@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
@@ -21,6 +22,14 @@ use crate::ffi::{self, FuseReq, FuseSessionRaw, MkCallbacks, MkSessionRaw, MkSta
 /// Default threshold above which read-only CAS blobs use `FUSE_PASSTHROUGH` (Phase 0 finding).
 pub const DEFAULT_PASSTHROUGH_MIN_BYTES: u64 = 16 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuseTransportMode {
+    /// FUSE-over-io_uring (replies inline on per-CPU ring threads; UAF-safe on libfuse 3.18.3).
+    IoUring,
+    /// Classic `/dev/fuse` with off-ring `AsyncFaultPool` for high-latency remote CAS backends.
+    ClassicAsync,
+}
+
 #[derive(Debug, Error)]
 pub enum FuseError {
     #[error("invalid mountpoint path")]
@@ -33,32 +42,169 @@ pub enum FuseError {
 
 #[derive(Debug, Clone)]
 pub struct FuseMountOptions {
-    pub enable_io_uring: bool,
+    pub transport: FuseTransportMode,
     pub io_uring_q_depth: u32,
     pub enable_passthrough: bool,
     pub strict_posix: bool,
     pub passthrough_min_bytes: u64,
     pub max_cached_backings: usize,
     pub num_threads: usize,
+    pub async_workers: usize,
 }
 
 impl Default for FuseMountOptions {
     fn default() -> Self {
         Self {
-            enable_io_uring: true,
+            transport: FuseTransportMode::IoUring,
             io_uring_q_depth: 64,
             enable_passthrough: true,
             strict_posix: false,
             passthrough_min_bytes: DEFAULT_PASSTHROUGH_MIN_BYTES,
             max_cached_backings: 4096,
-            num_threads: 0, // libfuse default (per-CPU in io_uring mode)
+            num_threads: 0,
+            async_workers: 16,
         }
     }
 }
 
 enum InvalMsg {
-    Entry { parent: InodeId, name: Vec<u8> },
-    Inode { ino: InodeId, off: i64, len: i64 },
+    Entry {
+        parent: InodeId,
+        name: Vec<u8>,
+        ack: Option<mpsc::SyncSender<()>>,
+    },
+    EntryAndParent {
+        parent: InodeId,
+        name: Vec<u8>,
+        ack: Option<mpsc::SyncSender<()>>,
+    },
+    Inode {
+        ino: InodeId,
+        off: i64,
+        len: i64,
+    },
+}
+
+/// RAII guard guaranteeing every off-ring `FuseReq` receives exactly one terminal reply,
+/// even if a worker panics (`Drop` replies `EIO`).
+struct PendingReq {
+    req: Option<FuseReq>,
+    inflight: Arc<AtomicUsize>,
+}
+
+unsafe impl Send for PendingReq {}
+
+impl PendingReq {
+    fn new(req: FuseReq, inflight: Arc<AtomicUsize>) -> Self {
+        inflight.fetch_add(1, Ordering::AcqRel);
+        Self {
+            req: Some(req),
+            inflight,
+        }
+    }
+
+    fn take(&mut self) -> FuseReq {
+        self.req.take().expect("PendingReq already replied")
+    }
+}
+
+impl Drop for PendingReq {
+    fn drop(&mut self) {
+        if let Some(req) = self.req.take() {
+            unsafe {
+                ffi::mk_reply_err(req, libc::EIO);
+            }
+        }
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum AsyncJob {
+    Lookup {
+        req: PendingReq,
+        parent: u64,
+        name: Vec<u8>,
+    },
+    Open {
+        req: PendingReq,
+        ino: u64,
+        flags: c_int,
+    },
+    Read {
+        req: PendingReq,
+        ino: u64,
+        size: usize,
+        off: i64,
+    },
+    Write {
+        req: PendingReq,
+        ino: u64,
+        data: Vec<u8>,
+        off: i64,
+    },
+    Opendir {
+        req: PendingReq,
+        ino: u64,
+    },
+}
+
+struct AsyncFaultPool {
+    tx: Mutex<Option<mpsc::SyncSender<AsyncJob>>>,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    inflight: Arc<AtomicUsize>,
+}
+
+impl AsyncFaultPool {
+    fn start(num_workers: usize, state: Arc<FuseServerState>) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<AsyncJob>(4096);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::with_capacity(num_workers.max(4));
+
+        for idx in 0..num_workers.max(4) {
+            let rx_c = Arc::clone(&shared_rx);
+            let st_c = Arc::clone(&state);
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("merklefs-fault-{idx}"))
+                    .spawn(move || loop {
+                        let job = { rx_c.lock().recv() };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            execute_async_job(&st_c, job);
+                        }));
+                    })
+                    .expect("spawn async fault worker"),
+            );
+        }
+
+        Arc::new(Self {
+            tx: Mutex::new(Some(tx)),
+            workers: Mutex::new(workers),
+            inflight,
+        })
+    }
+
+    fn try_submit(&self, job: AsyncJob) -> Result<(), AsyncJob> {
+        let guard = self.tx.lock();
+        if let Some(ref tx) = *guard {
+            tx.try_send(job).map_err(|e| match e {
+                mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
+            })
+        } else {
+            Err(job)
+        }
+    }
+
+    fn shutdown_and_join(&self) {
+        self.tx.lock().take();
+        let handles: Vec<_> = self.workers.lock().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
 }
 
 struct OpenHandleEntry {
@@ -72,10 +218,13 @@ struct FuseServerState {
     uid: u32,
     gid: u32,
     passthrough_negotiated: AtomicBool,
+    shutting_down: AtomicBool,
     backings: BackingIdTable,
     open_files: Mutex<HashMap<u64, OpenHandleEntry>>,
     open_dirs: Mutex<HashMap<u64, DirHandle>>,
     next_fh: AtomicU64,
+    async_pool: Mutex<Option<Arc<AsyncFaultPool>>>,
+    inval_tx: Mutex<Option<mpsc::Sender<InvalMsg>>>,
 }
 
 impl FuseServerState {
@@ -96,11 +245,13 @@ impl FuseServerState {
         }
     }
 
-    fn attr_timeout(&self, _ino: InodeId) -> f64 {
-        if self.mount.read_only() {
+    /// Atomic inode-aware `attr_timeout`: 60s for `--ro` OR unmodified immutable `BaseFile`s on `--rw`,
+    /// 0s for dirty files, chunked files, and mutable directories.
+    fn attr_timeout_for(&self, is_immutable_base_file: bool) -> f64 {
+        if self.mount.read_only() || is_immutable_base_file {
             60.0
         } else {
-            0.0 // Always fresh fstat on RW mounts (zero stale size/mtime)
+            0.0
         }
     }
 
@@ -109,6 +260,164 @@ impl FuseServerState {
             60.0
         } else {
             1.0
+        }
+    }
+
+    fn enqueue_inval_inode(&self, ino: InodeId) {
+        if let Some(ref tx) = *self.inval_tx.lock() {
+            let _ = tx.send(InvalMsg::Inode {
+                ino,
+                off: 0,
+                len: -1, // Invalidate both attributes AND page cache
+            });
+        }
+    }
+
+    fn async_pool(&self) -> Option<Arc<AsyncFaultPool>> {
+        self.async_pool.lock().clone()
+    }
+}
+
+fn reply_open_with_backing(
+    st: &FuseServerState,
+    req: FuseReq,
+    ino: u64,
+    writable: bool,
+    truncate: bool,
+    backing: OpenFileBacking,
+) {
+    let pt_ok = st.passthrough_negotiated.load(Ordering::Acquire);
+    let decision = match backing {
+        OpenFileBacking::CasBlob { cas_fd, size, .. }
+            if pt_ok && !writable && size > st.opts.passthrough_min_bytes =>
+        {
+            st.backings.open_ro_passthrough(req, ino, cas_fd)
+        }
+        OpenFileBacking::DirtyScratch { .. } => {
+            if writable || truncate {
+                st.enqueue_inval_inode(ino);
+            }
+            st.backings.open_daemon(req, ino, true)
+        }
+        OpenFileBacking::Inline { .. }
+        | OpenFileBacking::CasBlob { .. }
+        | OpenFileBacking::Chunked => st.backings.open_daemon(req, ino, writable),
+    };
+
+    let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
+    st.open_files.lock().insert(
+        fh,
+        OpenHandleEntry {
+            ino,
+            mode: decision.mode,
+        },
+    );
+
+    // Note: `mk_reply_open` consumes `req` even on non-zero return; never pass `req` back to
+    // `mk_passthrough_close` after this point.
+    let rc = unsafe {
+        ffi::mk_reply_open(
+            req,
+            fh,
+            decision.backing_id,
+            if decision.direct_io { 1 } else { 0 },
+        )
+    };
+    if rc != 0 {
+        if let Some(ent) = st.open_files.lock().remove(&fh) {
+            st.mount.release_handle(ent.ino);
+        }
+    }
+}
+
+fn execute_async_job(st: &FuseServerState, job: AsyncJob) {
+    match job {
+        AsyncJob::Lookup {
+            mut req,
+            parent,
+            name,
+        } => {
+            let raw = req.take();
+            match st.mount.lookup_with_cacheability(parent, &name) {
+                Ok((ino, attrs, imm)) => {
+                    st.mount.inc_lookup(ino);
+                    let mk_st = st.to_mk_stat(ino, attrs);
+                    unsafe {
+                        ffi::mk_reply_entry(
+                            raw,
+                            &mk_st,
+                            st.entry_timeout(),
+                            st.attr_timeout_for(imm),
+                        );
+                    }
+                }
+                Err(e) => unsafe {
+                    ffi::mk_reply_err(raw, e.to_errno());
+                },
+            }
+        }
+        AsyncJob::Open {
+            mut req,
+            ino,
+            flags,
+        } => {
+            let raw = req.take();
+            let acc = flags & libc::O_ACCMODE;
+            let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+            let truncate = (flags & libc::O_TRUNC) != 0;
+            match st.mount.open_handle(ino, writable, truncate) {
+                Ok(backing) => reply_open_with_backing(st, raw, ino, writable, truncate, backing),
+                Err(e) => unsafe {
+                    ffi::mk_reply_err(raw, e.to_errno());
+                },
+            }
+        }
+        AsyncJob::Read {
+            mut req,
+            ino,
+            size,
+            off,
+        } => {
+            let raw = req.take();
+            match st.mount.read(ino, off.max(0) as u64, size) {
+                Ok(buf) => unsafe {
+                    ffi::mk_reply_buf(raw, buf.as_ptr(), buf.len());
+                },
+                Err(e) => unsafe {
+                    ffi::mk_reply_err(raw, e.to_errno());
+                },
+            }
+        }
+        AsyncJob::Write {
+            mut req,
+            ino,
+            data,
+            off,
+        } => {
+            let raw = req.take();
+            match st.mount.write(ino, off.max(0) as u64, &data) {
+                Ok(n) => unsafe {
+                    ffi::mk_reply_write(raw, n);
+                },
+                Err(e) => unsafe {
+                    ffi::mk_reply_err(raw, e.to_errno());
+                },
+            }
+        }
+        AsyncJob::Opendir { mut req, ino } => {
+            let raw = req.take();
+            match st.mount.opendir(ino) {
+                Ok(dh) => {
+                    let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
+                    st.open_dirs.lock().insert(fh, dh);
+                    unsafe {
+                        ffi::mk_reply_open(raw, fh, 0, 0);
+                    }
+                }
+                Err(e) => unsafe {
+                    ffi::mk_reply_err(raw, e.to_errno());
+                },
+            }
         }
     }
 }
@@ -127,13 +436,45 @@ extern "C" fn cb_init(ctx: *mut c_void, pt_enabled: c_int) {
 
 extern "C" fn cb_lookup(ctx: *mut c_void, req: FuseReq, parent: u64, name: *const c_char) {
     let st = unsafe { state_from_ctx(ctx) };
+    if st.shutting_down.load(Ordering::Acquire) {
+        unsafe { ffi::mk_reply_err(req, libc::EIO) };
+        return;
+    }
     let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
-    match st.mount.lookup(parent, name_bytes) {
-        Ok((ino, attrs)) => {
+
+    if let Some(pool) = st.async_pool() {
+        match st.mount.try_lookup_local_only(parent, name_bytes) {
+            Ok(Some((ino, attrs, imm))) => {
+                st.mount.inc_lookup(ino);
+                let mk_st = st.to_mk_stat(ino, attrs);
+                unsafe {
+                    ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout_for(imm));
+                }
+            }
+            Ok(None) => {
+                let job = AsyncJob::Lookup {
+                    req: PendingReq::new(req, Arc::clone(&pool.inflight)),
+                    parent,
+                    name: name_bytes.to_vec(),
+                };
+                if let Err(AsyncJob::Lookup { mut req, .. }) = pool.try_submit(job) {
+                    let raw = req.take();
+                    unsafe { ffi::mk_reply_err(raw, libc::ENOMEM) };
+                }
+            }
+            Err(e) => unsafe {
+                ffi::mk_reply_err(req, e.to_errno());
+            },
+        }
+        return;
+    }
+
+    match st.mount.lookup_with_cacheability(parent, name_bytes) {
+        Ok((ino, attrs, imm)) => {
             st.mount.inc_lookup(ino);
             let mk_st = st.to_mk_stat(ino, attrs);
             unsafe {
-                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout_for(imm));
             }
         }
         Err(e) => unsafe {
@@ -153,11 +494,11 @@ extern "C" fn cb_forget(ctx: *mut c_void, req: FuseReq, ino: u64, nlookup: u64) 
 
 extern "C" fn cb_getattr(ctx: *mut c_void, req: FuseReq, ino: u64) {
     let st = unsafe { state_from_ctx(ctx) };
-    match st.mount.getattr(ino) {
-        Ok(attrs) => {
+    match st.mount.getattr_with_cacheability(ino) {
+        Ok((attrs, imm)) => {
             let mk_st = st.to_mk_stat(ino, attrs);
             unsafe {
-                ffi::mk_reply_attr(req, &mk_st, st.attr_timeout(ino));
+                ffi::mk_reply_attr(req, &mk_st, st.attr_timeout_for(imm));
             }
         }
         Err(e) => unsafe {
@@ -192,7 +533,7 @@ extern "C" fn cb_setattr(
         Ok(attrs) => {
             let mk_st = st.to_mk_stat(ino, attrs);
             unsafe {
-                ffi::mk_reply_attr(req, &mk_st, st.attr_timeout(ino));
+                ffi::mk_reply_attr(req, &mk_st, 0.0);
             }
         }
         Err(e) => unsafe {
@@ -232,7 +573,7 @@ extern "C" fn cb_mkdir(
             st.mount.inc_lookup(ino);
             let mk_st = st.to_mk_stat(ino, attrs);
             unsafe {
-                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), 0.0);
             }
         }
         Err(e) => unsafe {
@@ -282,7 +623,7 @@ extern "C" fn cb_symlink(
             st.mount.inc_lookup(ino);
             let mk_st = st.to_mk_stat(ino, attrs);
             unsafe {
-                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), 0.0);
             }
         }
         Err(e) => unsafe {
@@ -321,55 +662,42 @@ extern "C" fn cb_rename(
 
 extern "C" fn cb_open(ctx: *mut c_void, req: FuseReq, ino: u64, flags: c_int) {
     let st = unsafe { state_from_ctx(ctx) };
+    if st.shutting_down.load(Ordering::Acquire) {
+        unsafe { ffi::mk_reply_err(req, libc::EIO) };
+        return;
+    }
     let acc = flags & libc::O_ACCMODE;
     let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
     let truncate = (flags & libc::O_TRUNC) != 0;
 
-    let backing = match st.mount.open_handle(ino, writable, truncate) {
-        Ok(b) => b,
-        Err(e) => {
-            unsafe {
-                ffi::mk_reply_err(req, e.to_errno());
+    if let Some(pool) = st.async_pool() {
+        match st.mount.try_open_handle_local_only(ino, writable, truncate) {
+            Ok(Some(backing)) => {
+                reply_open_with_backing(st, req, ino, writable, truncate, backing);
             }
-            return;
+            Ok(None) => {
+                let job = AsyncJob::Open {
+                    req: PendingReq::new(req, Arc::clone(&pool.inflight)),
+                    ino,
+                    flags,
+                };
+                if let Err(AsyncJob::Open { mut req, .. }) = pool.try_submit(job) {
+                    let raw = req.take();
+                    unsafe { ffi::mk_reply_err(raw, libc::ENOMEM) };
+                }
+            }
+            Err(e) => unsafe {
+                ffi::mk_reply_err(req, e.to_errno());
+            },
         }
-    };
+        return;
+    }
 
-    let pt_ok = st.passthrough_negotiated.load(Ordering::Acquire);
-    let decision = match backing {
-        OpenFileBacking::CasBlob { cas_fd, size, .. }
-            if pt_ok && !writable && size > st.opts.passthrough_min_bytes =>
-        {
-            st.backings.open_ro_passthrough(req, ino, cas_fd)
-        }
-        OpenFileBacking::DirtyScratch { .. } => st.backings.open_daemon(req, ino, true),
-        OpenFileBacking::Inline { .. }
-        | OpenFileBacking::CasBlob { .. }
-        | OpenFileBacking::Chunked => st.backings.open_daemon(req, ino, writable),
-    };
-
-    let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
-    st.open_files.lock().insert(
-        fh,
-        OpenHandleEntry {
-            ino,
-            mode: decision.mode,
+    match st.mount.open_handle(ino, writable, truncate) {
+        Ok(backing) => reply_open_with_backing(st, req, ino, writable, truncate, backing),
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
         },
-    );
-
-    let rc = unsafe {
-        ffi::mk_reply_open(
-            req,
-            fh,
-            decision.backing_id,
-            if decision.direct_io { 1 } else { 0 },
-        )
-    };
-    if rc != 0 {
-        if let Some(ent) = st.open_files.lock().remove(&fh) {
-            st.backings.on_release(req, ent.ino, ent.mode);
-            st.mount.release_handle(ent.ino);
-        }
     }
 }
 
@@ -416,14 +744,13 @@ extern "C" fn cb_create(
             req,
             &mk_st,
             st.entry_timeout(),
-            st.attr_timeout(ino),
+            0.0,
             fh,
             if decision.direct_io { 1 } else { 0 },
         )
     };
     if rc != 0 {
         if let Some(ent) = st.open_files.lock().remove(&fh) {
-            st.backings.on_release(req, ent.ino, ent.mode);
             st.mount.release_handle(ent.ino);
         }
     }
@@ -438,6 +765,34 @@ extern "C" fn cb_read(
     off: i64,
 ) {
     let st = unsafe { state_from_ctx(ctx) };
+    if st.shutting_down.load(Ordering::Acquire) {
+        unsafe { ffi::mk_reply_err(req, libc::EIO) };
+        return;
+    }
+    if let Some(pool) = st.async_pool() {
+        match st.mount.try_read_local_only(ino, off.max(0) as u64, size) {
+            Ok(Some(buf)) => unsafe {
+                ffi::mk_reply_buf(req, buf.as_ptr(), buf.len());
+            },
+            Ok(None) => {
+                let job = AsyncJob::Read {
+                    req: PendingReq::new(req, Arc::clone(&pool.inflight)),
+                    ino,
+                    size,
+                    off,
+                };
+                if let Err(AsyncJob::Read { mut req, .. }) = pool.try_submit(job) {
+                    let raw = req.take();
+                    unsafe { ffi::mk_reply_err(raw, libc::ENOMEM) };
+                }
+            }
+            Err(e) => unsafe {
+                ffi::mk_reply_err(req, e.to_errno());
+            },
+        }
+        return;
+    }
+
     match st.mount.read(ino, off.max(0) as u64, size) {
         Ok(buf) => unsafe {
             ffi::mk_reply_buf(req, buf.as_ptr(), buf.len());
@@ -458,7 +813,24 @@ extern "C" fn cb_write(
     off: i64,
 ) {
     let st = unsafe { state_from_ctx(ctx) };
+    if st.shutting_down.load(Ordering::Acquire) {
+        unsafe { ffi::mk_reply_err(req, libc::EIO) };
+        return;
+    }
     let slice = unsafe { std::slice::from_raw_parts(buf, size) };
+    if let Some(pool) = st.async_pool() {
+        let job = AsyncJob::Write {
+            req: PendingReq::new(req, Arc::clone(&pool.inflight)),
+            ino,
+            data: slice.to_vec(),
+            off,
+        };
+        if let Err(AsyncJob::Write { mut req, .. }) = pool.try_submit(job) {
+            let raw = req.take();
+            unsafe { ffi::mk_reply_err(raw, libc::ENOMEM) };
+        }
+        return;
+    }
     match st.mount.write(ino, off.max(0) as u64, slice) {
         Ok(n) => unsafe {
             ffi::mk_reply_write(req, n);
@@ -490,6 +862,21 @@ extern "C" fn cb_fsync(_ctx: *mut c_void, req: FuseReq, _ino: u64, _fh: u64, _da
 
 extern "C" fn cb_opendir(ctx: *mut c_void, req: FuseReq, ino: u64) {
     let st = unsafe { state_from_ctx(ctx) };
+    if st.shutting_down.load(Ordering::Acquire) {
+        unsafe { ffi::mk_reply_err(req, libc::EIO) };
+        return;
+    }
+    if let Some(pool) = st.async_pool() {
+        let job = AsyncJob::Opendir {
+            req: PendingReq::new(req, Arc::clone(&pool.inflight)),
+            ino,
+        };
+        if let Err(AsyncJob::Opendir { mut req, .. }) = pool.try_submit(job) {
+            let raw = req.take();
+            unsafe { ffi::mk_reply_err(raw, libc::ENOMEM) };
+        }
+        return;
+    }
     match st.mount.opendir(ino) {
         Ok(dh) => {
             let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -579,7 +966,8 @@ fn kernel_uring_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Live mounted FUSE filesystem handle. Dropping it cleanly unmounts and joins threads.
+/// Live mounted FUSE filesystem handle. Dropping it drains all async workers, cleanly
+/// unmounts, joins all threads, and destroys the libfuse session in UAF-free order.
 pub struct FuseMountHandle {
     mountpoint: PathBuf,
     mount: Arc<MountInstance>,
@@ -611,20 +999,42 @@ impl FuseMountHandle {
         self.state.backings.open_counts()
     }
 
-    /// Non-blocking off-thread dentry invalidation (never called while holding mount locks).
+    /// Non-blocking off-thread dentry invalidation.
     pub fn notify_inval_entry(&self, parent: InodeId, name: Vec<u8>) {
         if let Some(ref tx) = self.inval_tx {
-            let _ = tx.send(InvalMsg::Entry { parent, name });
+            let _ = tx.send(InvalMsg::Entry {
+                parent,
+                name,
+                ack: None,
+            });
         }
     }
 
-    /// Non-blocking off-thread inode invalidation.
+    /// Synchronously wait for off-thread invalidation of BOTH `(parent, name)` and `parent`
+    /// attributes (`SWAP_SUBTREE` publication barrier; must NOT be called holding mount locks).
+    pub fn notify_inval_entry_and_parent_sync(&self, parent: InodeId, name: Vec<u8>) {
+        if let Some(ref tx) = self.inval_tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx
+                .send(InvalMsg::EntryAndParent {
+                    parent,
+                    name,
+                    ack: Some(ack_tx),
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Non-blocking off-thread inode invalidation (attrs + cached pages).
     pub fn notify_inval_inode(&self, ino: InodeId) {
         if let Some(ref tx) = self.inval_tx {
             let _ = tx.send(InvalMsg::Inode {
                 ino,
                 off: 0,
-                len: 0,
+                len: -1,
             });
         }
     }
@@ -632,13 +1042,20 @@ impl FuseMountHandle {
 
 impl Drop for FuseMountHandle {
     fn drop(&mut self) {
-        // 1. Stop invalidator first so no notify calls race unmount/destroy.
+        // 1. Reject new incoming callbacks inline with EIO so async pool stops growing.
+        self.state.shutting_down.store(true, Ordering::Release);
+        // 2. Drain and join async fault workers WHILE the FUSE session is still live so every
+        //    pending `FuseReq` is cleanly replied to (zero UAF!).
+        if let Some(pool) = self.state.async_pool.lock().take() {
+            pool.shutdown_and_join();
+        }
+        // 3. Stop off-thread invalidator before unmount/destroy.
+        self.state.inval_tx.lock().take();
         self.inval_tx.take();
         if let Some(t) = self.inval_thread.take() {
             let _ = t.join();
         }
-        // 2. Unmount WHILE the FUSE loop is still running so kernel `umount` can complete
-        //    its final VFS lookup/FUSE_DESTROY without deadlocking against an exited session.
+        // 4. Unmount WHILE loop thread is still running so kernel `umount` completes cleanly.
         let umount_ok = std::process::Command::new("umount")
             .arg(&self.mountpoint)
             .status()
@@ -649,7 +1066,7 @@ impl Drop for FuseMountHandle {
                 .args(["-l", &self.mountpoint.to_string_lossy()])
                 .status();
         }
-        // 3. Signal session exit and join the FUSE worker loop cleanly.
+        // 5. Signal session exit, join loop thread, and destroy session.
         unsafe {
             ffi::mk_session_exit(self.session);
         }
@@ -663,8 +1080,7 @@ impl Drop for FuseMountHandle {
     }
 }
 
-/// Mount `mount` at `mountpoint` using `libfuse 3.18+` with automatic FUSE-over-`io_uring`
-/// and selective `FUSE_PASSTHROUGH` negotiation.
+/// Mount `mount` at `mountpoint` using `libfuse 3.18+` with either `IoUring` or `ClassicAsync`.
 pub fn mount_merklefs(
     mount: Arc<MountInstance>,
     mountpoint: impl Into<PathBuf>,
@@ -682,11 +1098,20 @@ pub fn mount_merklefs(
         uid,
         gid,
         passthrough_negotiated: AtomicBool::new(false),
+        shutting_down: AtomicBool::new(false),
         backings: BackingIdTable::new(opts.max_cached_backings),
         open_files: Mutex::new(HashMap::new()),
         open_dirs: Mutex::new(HashMap::new()),
         next_fh: AtomicU64::new(1),
+        async_pool: Mutex::new(None),
+        inval_tx: Mutex::new(None),
     });
+
+    let use_io_uring = opts.transport == FuseTransportMode::IoUring && kernel_uring_enabled();
+    if opts.transport == FuseTransportMode::ClassicAsync {
+        let pool = AsyncFaultPool::start(opts.async_workers, Arc::clone(&state));
+        *state.async_pool.lock() = Some(pool);
+    }
 
     let mut opt_parts = vec![
         format!("fsname=merklefs:{}", mount.mount_id()),
@@ -695,7 +1120,7 @@ pub fn mount_merklefs(
     if mount.read_only() {
         opt_parts.push("ro".to_string());
     }
-    if opts.enable_io_uring && kernel_uring_enabled() {
+    if use_io_uring {
         opt_parts.push("io_uring".to_string());
         opt_parts.push(format!("io_uring_q_depth={}", opts.io_uring_q_depth));
     }
@@ -735,11 +1160,17 @@ pub fn mount_merklefs(
 
     let session = unsafe { ffi::mk_session_create(c_opts.as_ptr(), opts.num_threads as c_int, cb_ptr) };
     if session.is_null() {
+        if let Some(pool) = state.async_pool.lock().take() {
+            pool.shutdown_and_join();
+        }
         unsafe { drop(Box::from_raw(cb_ptr)) };
         return Err(FuseError::SessionCreateFailed);
     }
 
     if unsafe { ffi::mk_session_mount(session, c_mnt.as_ptr()) } != 0 {
+        if let Some(pool) = state.async_pool.lock().take() {
+            pool.shutdown_and_join();
+        }
         unsafe {
             ffi::mk_session_unmount_and_destroy(session);
             drop(Box::from_raw(cb_ptr));
@@ -747,8 +1178,8 @@ pub fn mount_merklefs(
         return Err(FuseError::MountFailed(mountpoint));
     }
 
-    // Off-thread invalidator worker (prevents FUSE notify-under-lock deadlocks).
     let (inval_tx, inval_rx) = mpsc::channel::<InvalMsg>();
+    *state.inval_tx.lock() = Some(inval_tx.clone());
     let raw_se = unsafe { ffi::mk_session_raw(session) } as usize;
     let inval_thread = thread::Builder::new()
         .name(format!("merklefs-inval-{}", mount.mount_id()))
@@ -756,9 +1187,23 @@ pub fn mount_merklefs(
             let se = raw_se as FuseSessionRaw;
             while let Ok(msg) = inval_rx.recv() {
                 match msg {
-                    InvalMsg::Entry { parent, name } => unsafe {
-                        ffi::mk_notify_inval_entry(se, parent, name.as_ptr(), name.len());
-                    },
+                    InvalMsg::Entry { parent, name, ack } => {
+                        unsafe {
+                            ffi::mk_notify_inval_entry(se, parent, name.as_ptr(), name.len());
+                        }
+                        if let Some(a) = ack {
+                            let _ = a.try_send(());
+                        }
+                    }
+                    InvalMsg::EntryAndParent { parent, name, ack } => {
+                        unsafe {
+                            ffi::mk_notify_inval_entry(se, parent, name.as_ptr(), name.len());
+                            ffi::mk_notify_inval_inode(se, parent, 0, -1);
+                        }
+                        if let Some(a) = ack {
+                            let _ = a.try_send(());
+                        }
+                    }
                     InvalMsg::Inode { ino, off, len } => unsafe {
                         ffi::mk_notify_inval_inode(se, ino, off, len);
                     },

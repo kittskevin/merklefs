@@ -149,15 +149,34 @@ fn main() {
         }
         "snapshot" => {
             if rest.is_empty() {
-                eprintln!("Usage: merklefs snapshot <mount_id> [--pin <name>]");
+                eprintln!("Usage: merklefs snapshot <mount_id> [--pin <name>] [--push]");
                 std::process::exit(2);
             }
             let mount_id = rest[0].clone();
             let mut pin_name = None;
-            if rest.len() == 3 && rest[1] == "--pin" {
-                pin_name = Some(rest[2].clone());
+            let mut push = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--pin" if i + 1 < rest.len() => {
+                        pin_name = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--push" => {
+                        push = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown snapshot option: {other}");
+                        std::process::exit(2);
+                    }
+                }
             }
-            RpcRequest::Snapshot { mount_id, pin_name }
+            RpcRequest::Snapshot {
+                mount_id,
+                pin_name,
+                push,
+            }
         }
         "swap-subtree" => {
             if rest.len() != 3 {

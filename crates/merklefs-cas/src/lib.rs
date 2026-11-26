@@ -9,6 +9,6 @@ pub mod store;
 pub use cache::{CacheStats, ShardCache};
 pub use error::CasError;
 pub use store::{
-    ficlone_or_copy, CasConfig, CasFd, CasStats, CasStore, GcReport, MetaKind, NoopFetcher,
-    ObjectFetcher, ObjectKind, Prehydrator, StagingWriter,
+    ficlone_or_copy, validate_root_name, CasConfig, CasFd, CasStats, CasStore, GcPinGuard,
+    GcReport, MetaKind, NoopFetcher, ObjectFetcher, ObjectKind, Prehydrator, StagingWriter,
 };

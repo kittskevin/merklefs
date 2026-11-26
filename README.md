@@ -16,6 +16,7 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver C
 - [Phase 0: Results & Architectural Assessment](docs/phase0-results.md)
 - [Phase 1: Userspace Core Design Spec](docs/phase1-design.md)
 - [Phase 1: Live Benchmark Results](docs/phase1-results.md)
+- [Track 1: Transport-Agnostic CAS RPC & Async Faulting Design](docs/track1-cas-rpc-design.md)
 
 ## Repository Layout
 

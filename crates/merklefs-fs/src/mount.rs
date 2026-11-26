@@ -539,6 +539,216 @@ impl MountInstance {
         }
     }
 
+    /// O(1) check whether an inode is an unmodified immutable base file (safe for 60s `attr_timeout` on `--rw`).
+    fn is_immutable_base_file_locked(g: &MountInner, ino: InodeId) -> bool {
+        if g.active.dirty_inodes.contains(&ino) {
+            return false;
+        }
+        let Some(rec) = g.inodes.get(&ino) else {
+            return false;
+        };
+        if rec.unlinked {
+            return false;
+        }
+        matches!(
+            rec.state,
+            InodeState::File {
+                backing: FileBacking::BaseBlob { .. } | FileBacking::BaseInline { .. },
+                meta_dirty: false,
+                ..
+            }
+        )
+    }
+
+    /// Atomic `(ino, attrs, is_immutable_base_file)` lookup under one lock snapshot.
+    pub fn lookup_with_cacheability(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+    ) -> Result<(InodeId, InodeAttrs, bool), FsError> {
+        let (ino, _) = self.lookup(parent_ino, name)?;
+        let g = self.inner.read();
+        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+        let imm = Self::is_immutable_base_file_locked(&g, ino);
+        Ok((ino, rec.live_attrs(), imm))
+    }
+
+    /// Pin-first local-only lookup (NEVER triggers remote `ObjectFetcher`).
+    /// Returns `Ok(None)` when a required shard or extent is missing locally (`WouldFault`).
+    pub fn try_lookup_local_only(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+    ) -> Result<Option<(InodeId, InodeAttrs, bool)>, FsError> {
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid filename"))?;
+        let base_shard = {
+            let g = self.inner.read();
+            if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
+                return Err(if g.inodes.contains_key(&parent_ino) {
+                    FsError::NotDir
+                } else {
+                    FsError::NotFound
+                });
+            }
+            match g.resolve_overlay_entry(parent_ino, name) {
+                OverlayLookup::Found(ino) => {
+                    let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+                    let imm = Self::is_immutable_base_file_locked(&g, ino);
+                    return Ok(Some((ino, rec.live_attrs(), imm)));
+                }
+                OverlayLookup::Whiteout | OverlayLookup::OpaqueStop => {
+                    return Err(FsError::NotFound);
+                }
+                OverlayLookup::Fallthrough => {
+                    if let Some(&ino) = g.dentries.get(&(parent_ino, name.to_vec())) {
+                        if let Some(rec) = g.inodes.get(&ino) {
+                            if !rec.unlinked {
+                                let imm = Self::is_immutable_base_file_locked(&g, ino);
+                                return Ok(Some((ino, rec.live_attrs(), imm)));
+                            }
+                        }
+                    }
+                    g.base_shard_of(parent_ino)?
+                }
+            }
+        };
+
+        let Some(root_sid) = base_shard else {
+            return Err(FsError::NotFound);
+        };
+        // Walk Prolly shards using strictly local-only reads.
+        let mut cur = match self.cas.try_get_local_dir_shard(root_sid) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        while cur.is_radix_internal() {
+            let idx = cur.partition_point_le(name);
+            if idx == 0 {
+                return Err(FsError::NotFound);
+            }
+            let cid = cur.entry(idx - 1).target_id;
+            cur = match self.cas.try_get_local_dir_shard(cid) {
+                Some(s) => s,
+                None => return Ok(None),
+            };
+        }
+        if let Some(idx) = cur.binary_search_index(name) {
+            let e = cur.entry(idx);
+            if e.kind == EntryKind::File
+                && (e.flags & ENTRY_FLAG_CHUNKED) != 0
+                && self
+                    .cas
+                    .try_get_local_extent_shard(e.target_id, Some(e.size))
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            // All required metadata shards are verified cached locally; run normal instantiation!
+            return self.lookup_with_cacheability(parent_ino, name).map(Some);
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// Pin-first local-only `open_handle` (returns `Ok(None)` = `WouldFault` if a remote blob is missing).
+    pub fn try_open_handle_local_only(
+        &self,
+        ino: InodeId,
+        writable: bool,
+        truncate: bool,
+    ) -> Result<Option<OpenFileBacking>, FsError> {
+        if writable || truncate {
+            if self.cfg.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            if !truncate {
+                let needs_remote_cow = {
+                    let g = self.inner.read();
+                    match g.inodes.get(&ino).map(|r| &r.state) {
+                        Some(InodeState::File {
+                            backing: FileBacking::BaseBlob { content_id, .. },
+                            ..
+                        }) => self.cas.try_open_local_blob(*content_id).is_none(),
+                        _ => false,
+                    }
+                };
+                if needs_remote_cow {
+                    return Ok(None);
+                }
+            }
+            return self.open_handle(ino, writable, truncate).map(Some);
+        }
+
+        let backing = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File { backing, .. } => backing.clone(),
+                InodeState::Dir { .. } => return Err(FsError::IsDir),
+                InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot open symlink")),
+            }
+        };
+        if let FileBacking::BaseBlob { content_id, size } = backing {
+            let Some(cas_fd) = self.cas.try_open_local_blob(content_id) else {
+                return Ok(None);
+            };
+            let mut g = self.inner.write();
+            if let Some(rec) = g.inodes.get_mut(&ino) {
+                rec.open_handles += 1;
+            }
+            return Ok(Some(OpenFileBacking::CasBlob {
+                cas_fd,
+                content_id,
+                size,
+            }));
+        }
+        self.open_handle(ino, false, false).map(Some)
+    }
+
+    /// Pin-first local-only `read` (returns `Ok(None)` = `WouldFault` if blob/chunk isn't local yet).
+    pub fn try_read_local_only(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, FsError> {
+        let backing = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File { backing, .. } => backing.clone(),
+                InodeState::Dir { .. } => return Err(FsError::IsDir),
+                InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot read symlink")),
+            }
+        };
+        match backing {
+            FileBacking::BaseInline { .. } | FileBacking::DirtyScratch { .. } => {
+                self.read(ino, offset, len).map(Some)
+            }
+            FileBacking::BaseBlob { content_id, size } => {
+                if offset >= size {
+                    return Ok(Some(Vec::new()));
+                }
+                let Some(cas_fd) = self.cas.try_open_local_blob(content_id) else {
+                    return Ok(None);
+                };
+                let want = ((size - offset) as usize).min(len);
+                let mut buf = vec![0u8; want];
+                let n = read_full_at(cas_fd.file(), &mut buf, offset)?;
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+            FileBacking::Chunked { .. } => Ok(None),
+        }
+    }
+
+    /// Atomic `(attrs, is_immutable_base_file)` getattr under one lock snapshot.
+    pub fn getattr_with_cacheability(&self, ino: InodeId) -> Result<(InodeAttrs, bool), FsError> {
+        let g = self.inner.read();
+        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+        let imm = Self::is_immutable_base_file_locked(&g, ino);
+        Ok((rec.live_attrs(), imm))
+    }
+
     pub fn getattr(&self, ino: InodeId) -> Result<InodeAttrs, FsError> {
         let g = self.inner.read();
         let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;

@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use merklefs_cas::{CasConfig, CasStore, NoopFetcher, Prehydrator};
+use merklefs_cas::{CasConfig, CasStore, NoopFetcher, ObjectFetcher, Prehydrator};
+use merklefs_cas_rpc::{CasRpcClient, ClientConfig, RpcEndpoint};
 use merklefs_cli::rpc::{
     recv_request, send_response, verify_peer_cred, RpcRequest, RpcResponse, DEFAULT_SOCK_PATH,
 };
 use merklefs_format::Hash256;
 use merklefs_fs::{ingest_dir, MountConfig, MountInstance};
-use merklefs_fuse::{mount_merklefs, FuseMountHandle, FuseMountOptions};
+use merklefs_fuse::{mount_merklefs, FuseMountHandle, FuseMountOptions, FuseTransportMode};
 use parking_lot::Mutex;
 use serde_json::json;
 
@@ -29,9 +30,11 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 struct DaemonState {
     cas: Arc<CasStore>,
+    remote: Option<Arc<CasRpcClient>>,
+    default_transport: FuseTransportMode,
     prehydrator: Prehydrator,
     scratch_root: PathBuf,
-    mounts: Mutex<HashMap<String, FuseMountHandle>>,
+    mounts: Mutex<HashMap<String, Arc<FuseMountHandle>>>,
     next_mount_seq: AtomicU64,
 }
 
@@ -70,7 +73,8 @@ impl DaemonState {
 
         let mut opts = FuseMountOptions::default();
         opts.strict_posix = strict_posix;
-        let handle = mount_merklefs(inst, &mnt_path, opts).map_err(|e| e.to_string())?;
+        opts.transport = self.default_transport;
+        let handle = Arc::new(mount_merklefs(inst, &mnt_path, opts).map_err(|e| e.to_string())?);
         let passthrough = handle.passthrough_active();
         mounts.insert(id.clone(), handle);
 
@@ -169,7 +173,11 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
                 },
             }
         }
-        RpcRequest::Snapshot { mount_id, pin_name } => {
+        RpcRequest::Snapshot {
+            mount_id,
+            pin_name,
+            push,
+        } => {
             let inst_opt = state
                 .mounts
                 .lock()
@@ -177,16 +185,56 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
                 .map(|h| Arc::clone(h.mount_instance()));
             match inst_opt {
                 Some(inst) => match inst.snapshot(pin_name.as_deref()) {
-                    Ok(res) => RpcResponse::Ok {
-                        data: json!({
-                            "mount_id": mount_id,
-                            "new_root_shard_id": res.new_root_shard_id.to_hex(),
-                            "seal_us": res.seal_us,
-                            "materialize_us": res.materialize_us,
-                            "advance_us": res.advance_us,
-                            "changed_files": res.changed_files,
-                        }),
-                    },
+                    Ok(res) => {
+                        let push_info = if push {
+                            match &state.remote {
+                                Some(rpc) => match rpc.push_tree_delta(
+                                    &state.cas,
+                                    res.new_root_shard_id,
+                                    pin_name.as_deref(),
+                                ) {
+                                    Ok(ps) => Some(json!({
+                                        "pruned_subtrees": ps.pruned_subtrees,
+                                        "blobs_uploaded": ps.blobs_uploaded,
+                                        "extents_uploaded": ps.extents_uploaded,
+                                        "shards_uploaded": ps.shards_uploaded,
+                                        "bytes_uploaded": ps.bytes_uploaded,
+                                    })),
+                                    Err(e) => {
+                                        let _ = send_response(
+                                            &mut stream,
+                                            &RpcResponse::Err {
+                                                message: format!("snapshot push failed: {e}"),
+                                            },
+                                        );
+                                        return;
+                                    }
+                                },
+                                None => {
+                                    let _ = send_response(
+                                        &mut stream,
+                                        &RpcResponse::Err {
+                                            message: "--push requires merklefsd --remote".into(),
+                                        },
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        RpcResponse::Ok {
+                            data: json!({
+                                "mount_id": mount_id,
+                                "new_root_shard_id": res.new_root_shard_id.to_hex(),
+                                "seal_us": res.seal_us,
+                                "materialize_us": res.materialize_us,
+                                "advance_us": res.advance_us,
+                                "changed_files": res.changed_files,
+                                "push": push_info,
+                            }),
+                        }
+                    }
                     Err(e) => RpcResponse::Err {
                         message: e.to_string(),
                     },
@@ -210,11 +258,12 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.as_bytes())
                     .collect();
-                let mounts = state.mounts.lock();
-                match mounts.get(&mount_id) {
+                // Clone Arc and drop global mounts lock BEFORE swap_subtree (may fault remotely!).
+                let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+                match handle_opt {
                     Some(handle) => match handle.mount_instance().swap_subtree(&comps, shard_id) {
                         Ok(sw) => {
-                            handle.notify_inval_entry(sw.parent_ino, sw.leaf_name);
+                            handle.notify_inval_entry_and_parent_sync(sw.parent_ino, sw.leaf_name);
                             RpcResponse::Ok {
                                 data: json!({
                                     "mount_id": mount_id,
@@ -299,13 +348,16 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
 
 fn usage(prog: &str) {
     eprintln!(
-        "Usage: {prog} --cas <dir> --scratch <dir> [--sock <path>] [--no-fsync]\n\
+        "Usage: {prog} --cas <dir> --scratch <dir> [options]\n\
          \n\
          Options:\n\
-           --cas <dir>       Shared local NVMe CAS directory\n\
-           --scratch <dir>   Per-mount CoW scratch directory (same FS as --cas)\n\
-           --sock <path>     Control Unix socket path (default: {DEFAULT_SOCK_PATH})\n\
-           --no-fsync        Disable fdatasync/dir fsync (ephemeral benchmark mode)\n"
+           --cas <dir>          Shared local NVMe CAS directory\n\
+           --scratch <dir>      Per-mount CoW scratch directory (same FS as --cas)\n\
+           --sock <path>        Control Unix socket path (default: {DEFAULT_SOCK_PATH})\n\
+           --remote <uri>       Optional remote CAS RPC endpoint (unix://, tcp://, vsock://)\n\
+           --auth-token <tok>   Optional bearer auth token for --remote\n\
+           --async-faults       Use ClassicAsync off-ring fault pool (for high-latency remotes)\n\
+           --no-fsync           Disable fdatasync/dir fsync (ephemeral benchmark mode)\n"
     );
 }
 
@@ -314,6 +366,9 @@ fn main() {
     let mut cas_dir: Option<PathBuf> = None;
     let mut scratch_dir: Option<PathBuf> = None;
     let mut sock_path = PathBuf::from(DEFAULT_SOCK_PATH);
+    let mut remote_uri: Option<String> = None;
+    let mut auth_token: Option<String> = None;
+    let mut default_transport = FuseTransportMode::IoUring;
     let mut durable_fsync = true;
 
     let mut i = 1;
@@ -330,6 +385,18 @@ fn main() {
             "--sock" if i + 1 < args.len() => {
                 sock_path = PathBuf::from(&args[i + 1]);
                 i += 2;
+            }
+            "--remote" if i + 1 < args.len() => {
+                remote_uri = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--auth-token" if i + 1 < args.len() => {
+                auth_token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--async-faults" => {
+                default_transport = FuseTransportMode::ClassicAsync;
+                i += 1;
             }
             "--no-fsync" => {
                 durable_fsync = false;
@@ -357,10 +424,24 @@ fn main() {
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
     }
 
+    let remote_client: Option<Arc<CasRpcClient>> = remote_uri.as_ref().map(|uri| {
+        let ep = RpcEndpoint::parse(uri).unwrap_or_else(|e| {
+            eprintln!("Invalid --remote URI: {e}");
+            std::process::exit(2);
+        });
+        let mut ccfg = ClientConfig::new(ep);
+        ccfg.auth_token = auth_token.clone();
+        CasRpcClient::new(ccfg)
+    });
+    let fetcher: Arc<dyn ObjectFetcher> = match &remote_client {
+        Some(c) => Arc::clone(c) as Arc<dyn ObjectFetcher>,
+        None => Arc::new(NoopFetcher),
+    };
+
     fs::create_dir_all(&scratch_dir).expect("create scratch dir");
     let mut cas_cfg = CasConfig::new(&cas_dir);
     cas_cfg.durable_fsync = durable_fsync;
-    let cas = CasStore::open(cas_cfg, Arc::new(NoopFetcher)).expect("open CAS");
+    let cas = CasStore::open(cas_cfg, fetcher).expect("open CAS");
     let prehydrator = Prehydrator::start(Arc::clone(&cas), 2);
 
     if let Some(parent) = Path::new(&sock_path).parent() {
@@ -376,6 +457,8 @@ fn main() {
 
     let state = Arc::new(DaemonState {
         cas,
+        remote: remote_client,
+        default_transport,
         prehydrator,
         scratch_root: scratch_dir,
         mounts: Mutex::new(HashMap::new()),
@@ -401,8 +484,10 @@ fn main() {
         }
     }
 
-    // Cleanly unmount all active mounts before exit.
-    let active: Vec<(String, FuseMountHandle)> = state.mounts.lock().drain().collect();
+    if let Some(ref rpc) = state.remote {
+        rpc.cancel_all();
+    }
+    let active: Vec<(String, Arc<FuseMountHandle>)> = state.mounts.lock().drain().collect();
     for (id, handle) in active {
         eprintln!("merklefsd unmounting {id}...");
         drop(handle);

@@ -20,4 +20,13 @@ pub enum CasError {
 
     #[error("remote fetch failed: {0}")]
     Remote(String),
+
+    #[error("missing child object required for closure: {0}")]
+    MissingChild(Hash256),
+
+    #[error("invalid root pin name: {0}")]
+    InvalidRootName(&'static str),
+
+    #[error("root pin compare-and-swap conflict")]
+    PinConflict,
 }

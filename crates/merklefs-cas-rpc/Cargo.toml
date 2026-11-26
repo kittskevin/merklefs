@@ -1,0 +1,11 @@
+[package]
+name = "merklefs-cas-rpc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+merklefs-format = { path = "../merklefs-format" }
+merklefs-cas = { path = "../merklefs-cas" }
+libc = "0.2"
+parking_lot = "0.12"
+thiserror = "2"

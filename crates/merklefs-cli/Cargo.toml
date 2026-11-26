@@ -11,9 +11,14 @@ path = "src/bin/merklefsd.rs"
 name = "merklefs"
 path = "src/bin/merklefs.rs"
 
+[[bin]]
+name = "merklefs-casd"
+path = "src/bin/merklefs_casd.rs"
+
 [dependencies]
 merklefs-format = { path = "../merklefs-format" }
 merklefs-cas = { path = "../merklefs-cas" }
+merklefs-cas-rpc = { path = "../merklefs-cas-rpc" }
 merklefs-delta = { path = "../merklefs-delta" }
 merklefs-fs = { path = "../merklefs-fs" }
 merklefs-fuse = { path = "../merklefs-fuse" }

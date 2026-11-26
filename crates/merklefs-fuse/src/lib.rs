@@ -7,5 +7,6 @@ pub mod server;
 
 pub use backing::{BackingIdTable, HandleMode, OpenDecision};
 pub use server::{
-    mount_merklefs, FuseError, FuseMountHandle, FuseMountOptions, DEFAULT_PASSTHROUGH_MIN_BYTES,
+    mount_merklefs, FuseError, FuseMountHandle, FuseMountOptions, FuseTransportMode,
+    DEFAULT_PASSTHROUGH_MIN_BYTES,
 };

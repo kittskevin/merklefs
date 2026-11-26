@@ -149,11 +149,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "merklefs-cas-rpc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "merklefs-cas",
+ "merklefs-format",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
 name = "merklefs-cli"
 version = "0.1.0"
 dependencies = [
  "libc",
  "merklefs-cas",
+ "merklefs-cas-rpc",
  "merklefs-delta",
  "merklefs-format",
  "merklefs-fs",
@@ -202,6 +214,7 @@ dependencies = [
  "cc",
  "libc",
  "merklefs-cas",
+ "merklefs-cas-rpc",
  "merklefs-delta",
  "merklefs-format",
  "merklefs-fs",

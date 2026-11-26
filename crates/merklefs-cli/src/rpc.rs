@@ -27,6 +27,8 @@ pub enum RpcRequest {
     Snapshot {
         mount_id: String,
         pin_name: Option<String>,
+        #[serde(default)]
+        push: bool,
     },
     Clone {
         root_shard_id: String,

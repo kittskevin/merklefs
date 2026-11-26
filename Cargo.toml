@@ -5,6 +5,7 @@ members = [
     "client",
     "crates/merklefs-format",
     "crates/merklefs-cas",
+    "crates/merklefs-cas-rpc",
     "crates/merklefs-delta",
     "crates/merklefs-fs",
     "crates/merklefs-fuse",
