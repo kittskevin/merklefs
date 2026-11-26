@@ -1,0 +1,10 @@
+[package]
+name = "merklefs-delta"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+merklefs-format = { path = "../merklefs-format" }
+merklefs-cas = { path = "../merklefs-cas" }
+parking_lot = "0.12"
+thiserror = "2"

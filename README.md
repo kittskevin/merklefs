@@ -8,14 +8,19 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver C
 - [Phase 0: Linux FUSE Fast Paths Benchmark Plan](docs/benchmark-plan.md)
 - [Phase 0: Results & Architectural Assessment](docs/phase0-results.md)
 - [Phase 1: Userspace Core Design Spec](docs/phase1-design.md)
+- [Phase 1: Live Benchmark Results](docs/phase1-results.md)
 
 ## Repository Layout
 
-- `bench/` — `fio` job files (`W1`, `W2`), POSIX C11 small-file storm driver (`W3`), `setup_env.sh`, `run_all.sh`, `parse_results.py`, and `plot.py`
-- `usrbio-proto/` — Lock-free cache-line-padded SPSC `Ior` ring buffer, `memfd_create`/`mmap` `Iov` shared memory, and `SCM_RIGHTS` IPC wire protocol
-- `daemon/` — Rust Mini-USRBIO daemon (`fuser` read-only FUSE metadata mount + per-ring `io_uring` zero-copy data plane)
-- `client/` — Rust Mini-USRBIO client library & benchmark driver (1 `Ior`/`Iov` ring per thread)
-- `results/wsl2-ram/` — Reproducible CSVs, `perf` kernel profiles, and PNG charts
+- `crates/merklefs-format/` — Frozen canonical binary `DirShard`, content-defined multi-level Prolly tree, `ExtentShard`, streaming BLAKE3, strict zero-copy validator
+- `crates/merklefs-cas/` — Shared local NVMe CAS (`RENAME_NOREPLACE` + dir `fsync`), 16-way sharded LRU shard cache, detached single-flight `ObjectFetcher` returning pinned `CasFd`, GC pinning, `Prehydrator`
+- `crates/merklefs-delta/` — Per-mount CoW Delta Map, scratch manager (`FICLONE`), immutable `FrozenLayer`, and atomic `RebasePlan`
+- `crates/merklefs-fs/` — Portable multi-mount VFS engine, 3-phase `SNAPSHOT`/`ADVANCE_BASE` materializer, `SWAP_SUBTREE`, local-dir ingester, differential test suite
+- `crates/merklefs-fuse/` — Thin `libfuse 3.18+` low-level bindings (`FUSE-over-io_uring` + kernel-compliant `FuseIoMode` state machine + refcounted LRU `FUSE_PASSTHROUGH` cache)
+- `crates/merklefs-cli/` — `merklefsd` multi-mount daemon (`SO_PEERCRED` + `SCM_RIGHTS`) and `merklefs` control CLI
+- `bench/` — Phase 0 (`run_all.sh`) & Phase 1 (`run_phase1_bench.sh`) harnesses, `fio` jobs, C11 `w3_smallfile`, parser, and chart generator
+- `usrbio-proto/`, `daemon/`, `client/` — Phase 0 Mini-USRBIO Rust prototype (lock-free SPSC `Ior` + `memfd` `Iov` + `io_uring`)
+- `results/` — Reproducible Phase 0 & Phase 1 CSVs, `perf` profiles, and PNG charts
 
 ## Phase 0 Empirical Results (Linux 6.18 + `libfuse 3.18.3`)
 

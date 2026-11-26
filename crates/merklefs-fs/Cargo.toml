@@ -1,0 +1,12 @@
+[package]
+name = "merklefs-fs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+merklefs-format = { path = "../merklefs-format" }
+merklefs-cas = { path = "../merklefs-cas" }
+merklefs-delta = { path = "../merklefs-delta" }
+libc = "0.2"
+parking_lot = "0.12"
+thiserror = "2"

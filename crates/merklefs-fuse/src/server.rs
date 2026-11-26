@@ -1,0 +1,788 @@
+//! Linux FUSE low-level server connecting `libfuse 3.18+` (`io_uring` + `FUSE_PASSTHROUGH`)
+//! to `merklefs_fs::MountInstance`, with a dedicated non-blocking off-thread invalidation worker.
+
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use merklefs_delta::{InodeAttrs, InodeId};
+use merklefs_fs::{DirHandle, MountInstance, OpenFileBacking};
+use merklefs_format::EntryKind;
+use parking_lot::Mutex;
+use thiserror::Error;
+
+use crate::backing::{BackingIdTable, HandleMode};
+use crate::ffi::{self, FuseReq, FuseSessionRaw, MkCallbacks, MkSessionRaw, MkStat};
+
+/// Default threshold above which read-only CAS blobs use `FUSE_PASSTHROUGH` (Phase 0 finding).
+pub const DEFAULT_PASSTHROUGH_MIN_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Error)]
+pub enum FuseError {
+    #[error("invalid mountpoint path")]
+    InvalidPath,
+    #[error("failed to create libfuse session")]
+    SessionCreateFailed,
+    #[error("failed to mount FUSE filesystem at {0}")]
+    MountFailed(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct FuseMountOptions {
+    pub enable_io_uring: bool,
+    pub io_uring_q_depth: u32,
+    pub enable_passthrough: bool,
+    pub strict_posix: bool,
+    pub passthrough_min_bytes: u64,
+    pub max_cached_backings: usize,
+    pub num_threads: usize,
+}
+
+impl Default for FuseMountOptions {
+    fn default() -> Self {
+        Self {
+            enable_io_uring: true,
+            io_uring_q_depth: 64,
+            enable_passthrough: true,
+            strict_posix: false,
+            passthrough_min_bytes: DEFAULT_PASSTHROUGH_MIN_BYTES,
+            max_cached_backings: 4096,
+            num_threads: 0, // libfuse default (per-CPU in io_uring mode)
+        }
+    }
+}
+
+enum InvalMsg {
+    Entry { parent: InodeId, name: Vec<u8> },
+    Inode { ino: InodeId, off: i64, len: i64 },
+}
+
+struct OpenHandleEntry {
+    ino: InodeId,
+    mode: HandleMode,
+}
+
+struct FuseServerState {
+    mount: Arc<MountInstance>,
+    opts: FuseMountOptions,
+    uid: u32,
+    gid: u32,
+    passthrough_negotiated: AtomicBool,
+    backings: BackingIdTable,
+    open_files: Mutex<HashMap<u64, OpenHandleEntry>>,
+    open_dirs: Mutex<HashMap<u64, DirHandle>>,
+    next_fh: AtomicU64,
+}
+
+impl FuseServerState {
+    fn to_mk_stat(&self, ino: InodeId, attrs: InodeAttrs) -> MkStat {
+        let ftype = match attrs.kind {
+            EntryKind::Dir => libc::S_IFDIR,
+            EntryKind::Symlink => libc::S_IFLNK,
+            EntryKind::File | EntryKind::RadixChild => libc::S_IFREG,
+        };
+        MkStat {
+            ino,
+            size: attrs.size,
+            mtime_ns: attrs.mtime_ns,
+            mode: ftype | (attrs.mode & 0o7777),
+            nlink: attrs.nlink,
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
+
+    fn attr_timeout(&self, _ino: InodeId) -> f64 {
+        if self.mount.read_only() {
+            60.0
+        } else {
+            0.0 // Always fresh fstat on RW mounts (zero stale size/mtime)
+        }
+    }
+
+    fn entry_timeout(&self) -> f64 {
+        if self.mount.read_only() {
+            60.0
+        } else {
+            1.0
+        }
+    }
+}
+
+// --- Extern "C" low-level FUSE callbacks ---
+
+unsafe fn state_from_ctx<'a>(ctx: *mut c_void) -> &'a FuseServerState {
+    &*(ctx as *const FuseServerState)
+}
+
+extern "C" fn cb_init(ctx: *mut c_void, pt_enabled: c_int) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let active = pt_enabled != 0 && st.opts.enable_passthrough && !st.opts.strict_posix;
+    st.passthrough_negotiated.store(active, Ordering::Release);
+}
+
+extern "C" fn cb_lookup(ctx: *mut c_void, req: FuseReq, parent: u64, name: *const c_char) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    match st.mount.lookup(parent, name_bytes) {
+        Ok((ino, attrs)) => {
+            st.mount.inc_lookup(ino);
+            let mk_st = st.to_mk_stat(ino, attrs);
+            unsafe {
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_forget(ctx: *mut c_void, req: FuseReq, ino: u64, nlookup: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    st.backings.on_forget(req, ino);
+    st.mount.forget(ino, nlookup);
+    unsafe {
+        ffi::mk_reply_none(req);
+    }
+}
+
+extern "C" fn cb_getattr(ctx: *mut c_void, req: FuseReq, ino: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    match st.mount.getattr(ino) {
+        Ok(attrs) => {
+            let mk_st = st.to_mk_stat(ino, attrs);
+            unsafe {
+                ffi::mk_reply_attr(req, &mk_st, st.attr_timeout(ino));
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_setattr(
+    ctx: *mut c_void,
+    req: FuseReq,
+    ino: u64,
+    valid: c_int,
+    mode: u32,
+    size: u64,
+    mtime_ns: i64,
+    mtime_now: c_int,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let m = if (valid & 1) != 0 { Some(mode) } else { None };
+    let s = if (valid & 2) != 0 { Some(size) } else { None };
+    let mt = if (valid & 4) != 0 {
+        Some(if mtime_now != 0 {
+            InodeAttrs::now_ns()
+        } else {
+            mtime_ns
+        })
+    } else {
+        None
+    };
+    match st.mount.setattr(ino, m, s, mt) {
+        Ok(attrs) => {
+            let mk_st = st.to_mk_stat(ino, attrs);
+            unsafe {
+                ffi::mk_reply_attr(req, &mk_st, st.attr_timeout(ino));
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_readlink(ctx: *mut c_void, req: FuseReq, ino: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    match st.mount.readlink(ino) {
+        Ok(target) => match CString::new(target) {
+            Ok(cs) => unsafe {
+                ffi::mk_reply_readlink(req, cs.as_ptr());
+            },
+            Err(_) => unsafe {
+                ffi::mk_reply_err(req, libc::EIO);
+            },
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_mkdir(
+    ctx: *mut c_void,
+    req: FuseReq,
+    parent: u64,
+    name: *const c_char,
+    mode: u32,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    match st.mount.mkdir(parent, name_bytes, mode) {
+        Ok((ino, attrs)) => {
+            st.mount.inc_lookup(ino);
+            let mk_st = st.to_mk_stat(ino, attrs);
+            unsafe {
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_unlink(ctx: *mut c_void, req: FuseReq, parent: u64, name: *const c_char) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    match st.mount.unlink(parent, name_bytes) {
+        Ok(()) => unsafe {
+            ffi::mk_reply_err(req, 0);
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_rmdir(ctx: *mut c_void, req: FuseReq, parent: u64, name: *const c_char) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    match st.mount.rmdir(parent, name_bytes) {
+        Ok(()) => unsafe {
+            ffi::mk_reply_err(req, 0);
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_symlink(
+    ctx: *mut c_void,
+    req: FuseReq,
+    link: *const c_char,
+    parent: u64,
+    name: *const c_char,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let target_bytes = unsafe { CStr::from_ptr(link).to_bytes() };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    match st.mount.symlink(parent, name_bytes, target_bytes) {
+        Ok((ino, attrs)) => {
+            st.mount.inc_lookup(ino);
+            let mk_st = st.to_mk_stat(ino, attrs);
+            unsafe {
+                ffi::mk_reply_entry(req, &mk_st, st.entry_timeout(), st.attr_timeout(ino));
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_rename(
+    ctx: *mut c_void,
+    req: FuseReq,
+    parent: u64,
+    name: *const c_char,
+    newparent: u64,
+    newname: *const c_char,
+    flags: u32,
+) {
+    if flags != 0 {
+        unsafe {
+            ffi::mk_reply_err(req, libc::EINVAL);
+        }
+        return;
+    }
+    let st = unsafe { state_from_ctx(ctx) };
+    let old_n = unsafe { CStr::from_ptr(name).to_bytes() };
+    let new_n = unsafe { CStr::from_ptr(newname).to_bytes() };
+    match st.mount.rename(parent, old_n, newparent, new_n) {
+        Ok(()) => unsafe {
+            ffi::mk_reply_err(req, 0);
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_open(ctx: *mut c_void, req: FuseReq, ino: u64, flags: c_int) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let acc = flags & libc::O_ACCMODE;
+    let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+    let truncate = (flags & libc::O_TRUNC) != 0;
+
+    let backing = match st.mount.open_handle(ino, writable, truncate) {
+        Ok(b) => b,
+        Err(e) => {
+            unsafe {
+                ffi::mk_reply_err(req, e.to_errno());
+            }
+            return;
+        }
+    };
+
+    let pt_ok = st.passthrough_negotiated.load(Ordering::Acquire);
+    let decision = match backing {
+        OpenFileBacking::CasBlob { cas_fd, size, .. }
+            if pt_ok && !writable && size > st.opts.passthrough_min_bytes =>
+        {
+            st.backings.open_ro_passthrough(req, ino, cas_fd)
+        }
+        OpenFileBacking::DirtyScratch { .. } => st.backings.open_daemon(req, ino, true),
+        OpenFileBacking::Inline { .. }
+        | OpenFileBacking::CasBlob { .. }
+        | OpenFileBacking::Chunked => st.backings.open_daemon(req, ino, writable),
+    };
+
+    let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
+    st.open_files.lock().insert(
+        fh,
+        OpenHandleEntry {
+            ino,
+            mode: decision.mode,
+        },
+    );
+
+    let rc = unsafe {
+        ffi::mk_reply_open(
+            req,
+            fh,
+            decision.backing_id,
+            if decision.direct_io { 1 } else { 0 },
+        )
+    };
+    if rc != 0 {
+        if let Some(ent) = st.open_files.lock().remove(&fh) {
+            st.backings.on_release(req, ent.ino, ent.mode);
+            st.mount.release_handle(ent.ino);
+        }
+    }
+}
+
+extern "C" fn cb_create(
+    ctx: *mut c_void,
+    req: FuseReq,
+    parent: u64,
+    name: *const c_char,
+    mode: u32,
+    _flags: c_int,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    let (ino, attrs) = match st.mount.create(parent, name_bytes, mode) {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe {
+                ffi::mk_reply_err(req, e.to_errno());
+            }
+            return;
+        }
+    };
+    st.mount.inc_lookup(ino);
+    if let Err(e) = st.mount.open_handle(ino, true, false) {
+        unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        }
+        return;
+    }
+
+    let decision = st.backings.open_daemon(req, ino, true);
+    let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
+    st.open_files.lock().insert(
+        fh,
+        OpenHandleEntry {
+            ino,
+            mode: decision.mode,
+        },
+    );
+
+    let mk_st = st.to_mk_stat(ino, attrs);
+    let rc = unsafe {
+        ffi::mk_reply_create(
+            req,
+            &mk_st,
+            st.entry_timeout(),
+            st.attr_timeout(ino),
+            fh,
+            if decision.direct_io { 1 } else { 0 },
+        )
+    };
+    if rc != 0 {
+        if let Some(ent) = st.open_files.lock().remove(&fh) {
+            st.backings.on_release(req, ent.ino, ent.mode);
+            st.mount.release_handle(ent.ino);
+        }
+    }
+}
+
+extern "C" fn cb_read(
+    ctx: *mut c_void,
+    req: FuseReq,
+    ino: u64,
+    _fh: u64,
+    size: usize,
+    off: i64,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    match st.mount.read(ino, off.max(0) as u64, size) {
+        Ok(buf) => unsafe {
+            ffi::mk_reply_buf(req, buf.as_ptr(), buf.len());
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_write(
+    ctx: *mut c_void,
+    req: FuseReq,
+    ino: u64,
+    _fh: u64,
+    buf: *const u8,
+    size: usize,
+    off: i64,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let slice = unsafe { std::slice::from_raw_parts(buf, size) };
+    match st.mount.write(ino, off.max(0) as u64, slice) {
+        Ok(n) => unsafe {
+            ffi::mk_reply_write(req, n);
+        },
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_release(ctx: *mut c_void, req: FuseReq, ino: u64, fh: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    if let Some(ent) = st.open_files.lock().remove(&fh) {
+        st.backings.on_release(req, ent.ino, ent.mode);
+        st.mount.release_handle(ent.ino);
+    } else {
+        st.mount.release_handle(ino);
+    }
+    unsafe {
+        ffi::mk_reply_err(req, 0);
+    }
+}
+
+extern "C" fn cb_fsync(_ctx: *mut c_void, req: FuseReq, _ino: u64, _fh: u64, _datasync: c_int) {
+    unsafe {
+        ffi::mk_reply_err(req, 0);
+    }
+}
+
+extern "C" fn cb_opendir(ctx: *mut c_void, req: FuseReq, ino: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    match st.mount.opendir(ino) {
+        Ok(dh) => {
+            let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
+            st.open_dirs.lock().insert(fh, dh);
+            unsafe {
+                ffi::mk_reply_open(req, fh, 0, 0);
+            }
+        }
+        Err(e) => unsafe {
+            ffi::mk_reply_err(req, e.to_errno());
+        },
+    }
+}
+
+extern "C" fn cb_readdir(
+    ctx: *mut c_void,
+    req: FuseReq,
+    _ino: u64,
+    fh: u64,
+    size: usize,
+    off: i64,
+) {
+    let st = unsafe { state_from_ctx(ctx) };
+    let dirs = st.open_dirs.lock();
+    let Some(dh) = dirs.get(&fh) else {
+        unsafe {
+            ffi::mk_reply_err(req, libc::EBADF);
+        }
+        return;
+    };
+
+    let mut out = vec![0u8; size];
+    let mut written = 0usize;
+    let slice = dh.read_from_cookie(off.max(0) as u64, 512);
+    for ent in slice {
+        let Ok(cname) = CString::new(ent.name.clone()) else {
+            continue;
+        };
+        let mode = match ent.kind {
+            EntryKind::Dir => libc::S_IFDIR,
+            EntryKind::Symlink => libc::S_IFLNK,
+            EntryKind::File | EntryKind::RadixChild => libc::S_IFREG,
+        };
+        let rem = size - written;
+        let needed = unsafe {
+            ffi::mk_add_direntry(
+                req,
+                out.as_mut_ptr().add(written),
+                rem,
+                cname.as_ptr(),
+                ent.ino,
+                mode,
+                ent.cookie as i64,
+            )
+        };
+        if needed > rem {
+            break;
+        }
+        written += needed;
+    }
+    drop(dirs);
+    unsafe {
+        ffi::mk_reply_buf(req, out.as_ptr(), written);
+    }
+}
+
+extern "C" fn cb_releasedir(ctx: *mut c_void, req: FuseReq, _ino: u64, fh: u64) {
+    let st = unsafe { state_from_ctx(ctx) };
+    st.open_dirs.lock().remove(&fh);
+    unsafe {
+        ffi::mk_reply_err(req, 0);
+    }
+}
+
+extern "C" fn cb_statfs(_ctx: *mut c_void, req: FuseReq, _ino: u64) {
+    unsafe {
+        ffi::mk_reply_statfs(req);
+    }
+}
+
+fn kernel_uring_enabled() -> bool {
+    std::fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
+        .map(|s| {
+            let t = s.trim();
+            t == "Y" || t == "y" || t == "1"
+        })
+        .unwrap_or(false)
+}
+
+/// Live mounted FUSE filesystem handle. Dropping it cleanly unmounts and joins threads.
+pub struct FuseMountHandle {
+    mountpoint: PathBuf,
+    mount: Arc<MountInstance>,
+    state: Arc<FuseServerState>,
+    session: MkSessionRaw,
+    inval_tx: Option<mpsc::Sender<InvalMsg>>,
+    inval_thread: Option<thread::JoinHandle<()>>,
+    loop_thread: Option<thread::JoinHandle<()>>,
+    _callbacks_box: *mut MkCallbacks,
+}
+
+unsafe impl Send for FuseMountHandle {}
+unsafe impl Sync for FuseMountHandle {}
+
+impl FuseMountHandle {
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    pub fn mount_instance(&self) -> &Arc<MountInstance> {
+        &self.mount
+    }
+
+    pub fn passthrough_active(&self) -> bool {
+        self.state.passthrough_negotiated.load(Ordering::Acquire)
+    }
+
+    pub fn open_stats(&self) -> (u64, u64, usize) {
+        self.state.backings.open_counts()
+    }
+
+    /// Non-blocking off-thread dentry invalidation (never called while holding mount locks).
+    pub fn notify_inval_entry(&self, parent: InodeId, name: Vec<u8>) {
+        if let Some(ref tx) = self.inval_tx {
+            let _ = tx.send(InvalMsg::Entry { parent, name });
+        }
+    }
+
+    /// Non-blocking off-thread inode invalidation.
+    pub fn notify_inval_inode(&self, ino: InodeId) {
+        if let Some(ref tx) = self.inval_tx {
+            let _ = tx.send(InvalMsg::Inode {
+                ino,
+                off: 0,
+                len: 0,
+            });
+        }
+    }
+}
+
+impl Drop for FuseMountHandle {
+    fn drop(&mut self) {
+        // 1. Stop invalidator first so no notify calls race unmount/destroy.
+        self.inval_tx.take();
+        if let Some(t) = self.inval_thread.take() {
+            let _ = t.join();
+        }
+        // 2. Unmount WHILE the FUSE loop is still running so kernel `umount` can complete
+        //    its final VFS lookup/FUSE_DESTROY without deadlocking against an exited session.
+        let umount_ok = std::process::Command::new("umount")
+            .arg(&self.mountpoint)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !umount_ok {
+            let _ = std::process::Command::new("umount")
+                .args(["-l", &self.mountpoint.to_string_lossy()])
+                .status();
+        }
+        // 3. Signal session exit and join the FUSE worker loop cleanly.
+        unsafe {
+            ffi::mk_session_exit(self.session);
+        }
+        if let Some(t) = self.loop_thread.take() {
+            let _ = t.join();
+        }
+        unsafe {
+            ffi::mk_session_unmount_and_destroy(self.session);
+            drop(Box::from_raw(self._callbacks_box));
+        }
+    }
+}
+
+/// Mount `mount` at `mountpoint` using `libfuse 3.18+` with automatic FUSE-over-`io_uring`
+/// and selective `FUSE_PASSTHROUGH` negotiation.
+pub fn mount_merklefs(
+    mount: Arc<MountInstance>,
+    mountpoint: impl Into<PathBuf>,
+    opts: FuseMountOptions,
+) -> Result<FuseMountHandle, FuseError> {
+    let mountpoint = mountpoint.into();
+    let c_mnt = CString::new(mountpoint.to_string_lossy().as_bytes())
+        .map_err(|_| FuseError::InvalidPath)?;
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let state = Arc::new(FuseServerState {
+        mount: Arc::clone(&mount),
+        opts: opts.clone(),
+        uid,
+        gid,
+        passthrough_negotiated: AtomicBool::new(false),
+        backings: BackingIdTable::new(opts.max_cached_backings),
+        open_files: Mutex::new(HashMap::new()),
+        open_dirs: Mutex::new(HashMap::new()),
+        next_fh: AtomicU64::new(1),
+    });
+
+    let mut opt_parts = vec![
+        format!("fsname=merklefs:{}", mount.mount_id()),
+        "default_permissions".to_string(),
+    ];
+    if mount.read_only() {
+        opt_parts.push("ro".to_string());
+    }
+    if opts.enable_io_uring && kernel_uring_enabled() {
+        opt_parts.push("io_uring".to_string());
+        opt_parts.push(format!("io_uring_q_depth={}", opts.io_uring_q_depth));
+    }
+    let c_opts = CString::new(opt_parts.join(",")).map_err(|_| FuseError::InvalidPath)?;
+
+    let cb = Box::new(MkCallbacks {
+        want_passthrough: if opts.enable_passthrough && !opts.strict_posix {
+            1
+        } else {
+            0
+        },
+        rust_ctx: Arc::as_ptr(&state) as *mut c_void,
+        on_init: Some(cb_init),
+        on_lookup: Some(cb_lookup),
+        on_forget: Some(cb_forget),
+        on_getattr: Some(cb_getattr),
+        on_setattr: Some(cb_setattr),
+        on_readlink: Some(cb_readlink),
+        on_mkdir: Some(cb_mkdir),
+        on_unlink: Some(cb_unlink),
+        on_rmdir: Some(cb_rmdir),
+        on_symlink: Some(cb_symlink),
+        on_rename: Some(cb_rename),
+        on_open: Some(cb_open),
+        on_read: Some(cb_read),
+        on_write: Some(cb_write),
+        on_release: Some(cb_release),
+        on_fsync: Some(cb_fsync),
+        on_opendir: Some(cb_opendir),
+        on_readdir: Some(cb_readdir),
+        on_releasedir: Some(cb_releasedir),
+        on_create: Some(cb_create),
+        on_statfs: Some(cb_statfs),
+        on_unsupported: None,
+    });
+    let cb_ptr = Box::into_raw(cb);
+
+    let session = unsafe { ffi::mk_session_create(c_opts.as_ptr(), opts.num_threads as c_int, cb_ptr) };
+    if session.is_null() {
+        unsafe { drop(Box::from_raw(cb_ptr)) };
+        return Err(FuseError::SessionCreateFailed);
+    }
+
+    if unsafe { ffi::mk_session_mount(session, c_mnt.as_ptr()) } != 0 {
+        unsafe {
+            ffi::mk_session_unmount_and_destroy(session);
+            drop(Box::from_raw(cb_ptr));
+        }
+        return Err(FuseError::MountFailed(mountpoint));
+    }
+
+    // Off-thread invalidator worker (prevents FUSE notify-under-lock deadlocks).
+    let (inval_tx, inval_rx) = mpsc::channel::<InvalMsg>();
+    let raw_se = unsafe { ffi::mk_session_raw(session) } as usize;
+    let inval_thread = thread::Builder::new()
+        .name(format!("merklefs-inval-{}", mount.mount_id()))
+        .spawn(move || {
+            let se = raw_se as FuseSessionRaw;
+            while let Ok(msg) = inval_rx.recv() {
+                match msg {
+                    InvalMsg::Entry { parent, name } => unsafe {
+                        ffi::mk_notify_inval_entry(se, parent, name.as_ptr(), name.len());
+                    },
+                    InvalMsg::Inode { ino, off, len } => unsafe {
+                        ffi::mk_notify_inval_inode(se, ino, off, len);
+                    },
+                }
+            }
+        })
+        .expect("spawn invalidation thread");
+
+    let sess_addr = session as usize;
+    let loop_thread = thread::Builder::new()
+        .name(format!("merklefs-fuse-{}", mount.mount_id()))
+        .spawn(move || {
+            let _ = unsafe { ffi::mk_session_loop(sess_addr as MkSessionRaw) };
+        })
+        .expect("spawn fuse loop thread");
+
+    Ok(FuseMountHandle {
+        mountpoint,
+        mount,
+        state,
+        session,
+        inval_tx: Some(inval_tx),
+        inval_thread: Some(inval_thread),
+        loop_thread: Some(loop_thread),
+        _callbacks_box: cb_ptr,
+    })
+}

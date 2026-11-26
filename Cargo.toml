@@ -3,6 +3,12 @@ members = [
     "usrbio-proto",
     "daemon",
     "client",
+    "crates/merklefs-format",
+    "crates/merklefs-cas",
+    "crates/merklefs-delta",
+    "crates/merklefs-fs",
+    "crates/merklefs-fuse",
+    "crates/merklefs-cli",
 ]
 resolver = "2"
 

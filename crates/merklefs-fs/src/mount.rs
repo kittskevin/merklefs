@@ -1,0 +1,1878 @@
+//! Thread-safe portable `MountInstance` implementing all VFS operations, CoW copy-up,
+//! pinned `readdir` merge cursors, `SNAPSHOT`/`ADVANCE_BASE`, and `SWAP_SUBTREE`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use merklefs_cas::{CasFd, CasStore};
+use merklefs_delta::{
+    DeltaEntry, DeltaLayer, FileBacking, FrozenInode, FrozenLayer, InodeAttrs, InodeId,
+    InodeRecord, InodeState, PromotedFileTarget, RebasePlan, ScratchManager, ROOT_INO,
+    SYNTHETIC_INO_BIT,
+};
+use merklefs_format::{
+    lookup_prolly_dir, validate_entry_name, EntryKind, Hash256, ProllyCursor, ValidatedShard,
+    ENTRY_FLAG_CHUNKED, ENTRY_FLAG_INLINE, MAX_NAMESPACE_DEPTH,
+};
+use parking_lot::RwLock;
+
+use crate::error::FsError;
+use crate::snapshot::{find_inline_off, materialize_snapshot};
+
+#[derive(Debug, Clone)]
+pub struct MountConfig {
+    pub mount_id: String,
+    pub root_shard_id: Hash256,
+    pub scratch_root: PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntryView {
+    pub ino: InodeId,
+    pub cookie: u64,
+    pub kind: EntryKind,
+    pub name: Vec<u8>,
+}
+
+/// Pinned directory listing handle created on `opendir` and freed on `releasedir`.
+/// Uses monotonic non-zero cookies (`1` = `.`, `2` = `..`, `>= 3` = entries) so `rm -rf`
+/// and concurrent `create`/`unlink`/`ADVANCE_BASE` never skip entries or loop forever.
+#[derive(Debug)]
+pub struct DirHandle {
+    entries: Vec<DirEntryView>,
+}
+
+impl DirHandle {
+    pub fn read_from_cookie(&self, cookie: u64, max_entries: usize) -> &[DirEntryView] {
+        let start = cookie as usize;
+        if start >= self.entries.len() {
+            return &[];
+        }
+        let end = (start + max_entries).min(self.entries.len());
+        &self.entries[start..end]
+    }
+}
+
+/// Resolved read/write backing returned to a frontend (such as `merklefs-fuse`) on `open()`.
+pub enum OpenFileBacking {
+    Inline {
+        shard: Arc<ValidatedShard>,
+        inline_off: u32,
+        size: u32,
+    },
+    CasBlob {
+        cas_fd: CasFd,
+        content_id: Hash256,
+        size: u64,
+    },
+    Chunked,
+    DirtyScratch {
+        file: Arc<File>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotResult {
+    pub new_root_shard_id: Hash256,
+    pub seal_us: u64,
+    pub materialize_us: u64,
+    pub advance_us: u64,
+    pub changed_files: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwapResult {
+    pub parent_ino: InodeId,
+    pub leaf_name: Vec<u8>,
+    pub new_subtree_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MountStats {
+    pub base_epoch: u64,
+    pub instantiated_inodes: usize,
+    pub active_dirty_entries: usize,
+    pub has_frozen_snapshot: bool,
+    pub cow_reflinks: u64,
+    pub cow_copies: u64,
+}
+
+struct MountInner {
+    base_root: Hash256,
+    base_epoch: u64,
+    next_frozen_gen: u64,
+    active: DeltaLayer,
+    frozen: Option<Arc<FrozenLayer>>,
+    inodes: HashMap<InodeId, InodeRecord>,
+    /// Instantiated `(parent_ino, name) -> ino` index ensuring single-flight identity
+    /// and `st_ino` preservation across `ADVANCE_BASE`.
+    dentries: HashMap<(InodeId, Vec<u8>), InodeId>,
+    /// Full reverse ancestry for all instantiated dirs and dirty nodes.
+    parent_of: HashMap<InodeId, (InodeId, Vec<u8>)>,
+    /// Deterministic base inode slot table keyed by `(parent_ino, leaf_shard_id)`.
+    shard_slots: HashMap<(InodeId, Hash256), u32>,
+    next_shard_slot: u32,
+    next_synthetic_ino: u64,
+}
+
+impl MountInner {
+    fn alloc_synthetic_ino(&mut self) -> InodeId {
+        let seq = self.next_synthetic_ino;
+        self.next_synthetic_ino += 1;
+        SYNTHETIC_INO_BIT | seq
+    }
+
+    fn deterministic_base_ino(
+        &mut self,
+        parent_ino: InodeId,
+        leaf_id: Hash256,
+        entry_idx: usize,
+    ) -> InodeId {
+        let slot = *self
+            .shard_slots
+            .entry((parent_ino, leaf_id))
+            .or_insert_with(|| {
+                let s = self.next_shard_slot;
+                self.next_shard_slot += 1;
+                s
+            });
+        // Keep high bit 0 (non-synthetic) and avoid ROOT_INO (1).
+        let candidate = ((slot as u64) << 32) | ((entry_idx as u64) + 2);
+        debug_assert!(candidate != ROOT_INO && (candidate & SYNTHETIC_INO_BIT) == 0);
+        candidate
+    }
+
+    fn resolve_overlay_entry(&self, parent_ino: InodeId, name: &[u8]) -> OverlayLookup {
+        let key = (parent_ino, name.to_vec());
+        if let Some(ent) = self.active.entries.get(&key) {
+            return match ent {
+                DeltaEntry::Whiteout => OverlayLookup::Whiteout,
+                DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => {
+                    OverlayLookup::Found(*ino)
+                }
+            };
+        }
+        if self.active.opaque_dirs.contains(&parent_ino) {
+            return OverlayLookup::OpaqueStop;
+        }
+        if let Some(ref frozen) = self.frozen {
+            if let Some(ent) = frozen.entries.get(&key) {
+                return match ent {
+                    DeltaEntry::Whiteout => OverlayLookup::Whiteout,
+                    DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => {
+                        OverlayLookup::Found(*ino)
+                    }
+                };
+            }
+            if frozen.opaque_dirs.contains(&parent_ino) {
+                return OverlayLookup::OpaqueStop;
+            }
+        }
+        OverlayLookup::Fallthrough
+    }
+
+    fn base_shard_of(&self, dir_ino: InodeId) -> Result<Option<Hash256>, FsError> {
+        let rec = self.inodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+        match &rec.state {
+            InodeState::Dir { base_shard, .. } => Ok(*base_shard),
+            _ => Err(FsError::NotDir),
+        }
+    }
+
+    fn is_ancestor(&self, possible_ancestor: InodeId, mut node: InodeId) -> bool {
+        let mut hops = 0usize;
+        loop {
+            if node == possible_ancestor {
+                return true;
+            }
+            if node == ROOT_INO || hops > MAX_NAMESPACE_DEPTH * 2 {
+                return false;
+            }
+            let Some(&(parent, _)) = self.parent_of.get(&node) else {
+                return false;
+            };
+            node = parent;
+            hops += 1;
+        }
+    }
+
+    fn bump_dir_mtime(&mut self, dir_ino: InodeId) {
+        let now = InodeAttrs::now_ns();
+        if let Some(rec) = self.inodes.get_mut(&dir_ino) {
+            rec.state.attrs_mut().mtime_ns = now;
+            if let InodeState::Dir { meta_dirty, .. } = &mut rec.state {
+                *meta_dirty = true;
+            }
+            self.active.dirty_inodes.insert(dir_ino);
+        }
+    }
+}
+
+enum OverlayLookup {
+    Found(InodeId),
+    Whiteout,
+    OpaqueStop,
+    Fallthrough,
+}
+
+pub struct MountInstance {
+    cfg: MountConfig,
+    cas: Arc<CasStore>,
+    scratch: ScratchManager,
+    inner: RwLock<MountInner>,
+    cow_reflinks: AtomicU64,
+    cow_copies: AtomicU64,
+}
+
+impl MountInstance {
+    pub fn new(cfg: MountConfig, cas: Arc<CasStore>) -> Result<Arc<Self>, FsError> {
+        // Validate root shard exists and is readable.
+        let _ = cas.ensure_dir_shard(cfg.root_shard_id)?;
+        let scratch = ScratchManager::new(&cfg.scratch_root, &cfg.mount_id)?;
+
+        let mut inodes = HashMap::new();
+        inodes.insert(
+            ROOT_INO,
+            InodeRecord::new(
+                ROOT_INO,
+                InodeState::Dir {
+                    base_shard: Some(cfg.root_shard_id),
+                    attrs: InodeAttrs::dir(0o755, InodeAttrs::now_ns()),
+                    meta_dirty: false,
+                },
+            ),
+        );
+
+        let inner = MountInner {
+            base_root: cfg.root_shard_id,
+            base_epoch: 1,
+            next_frozen_gen: 1,
+            active: DeltaLayer::default(),
+            frozen: None,
+            inodes,
+            dentries: HashMap::new(),
+            parent_of: HashMap::new(),
+            shard_slots: HashMap::new(),
+            next_shard_slot: 1,
+            next_synthetic_ino: 2,
+        };
+
+        Ok(Arc::new(Self {
+            cfg,
+            cas,
+            scratch,
+            inner: RwLock::new(inner),
+            cow_reflinks: AtomicU64::new(0),
+            cow_copies: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn mount_id(&self) -> &str {
+        &self.cfg.mount_id
+    }
+
+    pub fn cas(&self) -> &Arc<CasStore> {
+        &self.cas
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.cfg.read_only
+    }
+
+    pub fn base_root(&self) -> Hash256 {
+        self.inner.read().base_root
+    }
+
+    pub fn stats(&self) -> MountStats {
+        let g = self.inner.read();
+        MountStats {
+            base_epoch: g.base_epoch,
+            instantiated_inodes: g.inodes.len(),
+            active_dirty_entries: g.active.entries.len(),
+            has_frozen_snapshot: g.frozen.is_some(),
+            cow_reflinks: self.cow_reflinks.load(Ordering::Relaxed),
+            cow_copies: self.cow_copies.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Unified, lock-free-across-faults `lookup(parent_ino, name)` returning `(ino, attrs)`.
+    pub fn lookup(&self, parent_ino: InodeId, name: &[u8]) -> Result<(InodeId, InodeAttrs), FsError> {
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid filename"))?;
+
+        loop {
+            let (epoch, base_shard) = {
+                let g = self.inner.read();
+                if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
+                    return Err(if g.inodes.contains_key(&parent_ino) {
+                        FsError::NotDir
+                    } else {
+                        FsError::NotFound
+                    });
+                }
+                match g.resolve_overlay_entry(parent_ino, name) {
+                    OverlayLookup::Found(ino) => {
+                        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+                        return Ok((ino, rec.live_attrs()));
+                    }
+                    OverlayLookup::Whiteout | OverlayLookup::OpaqueStop => {
+                        return Err(FsError::NotFound);
+                    }
+                    OverlayLookup::Fallthrough => {
+                        if let Some(&ino) = g.dentries.get(&(parent_ino, name.to_vec())) {
+                            if let Some(rec) = g.inodes.get(&ino) {
+                                if !rec.unlinked {
+                                    return Ok((ino, rec.live_attrs()));
+                                }
+                            }
+                        }
+                        (g.base_epoch, g.base_shard_of(parent_ino)?)
+                    }
+                }
+            };
+
+            let Some(shard_id) = base_shard else {
+                return Err(FsError::NotFound);
+            };
+
+            // Fault shard outside the mount lock!
+            let Some((leaf, entry_idx)) = lookup_prolly_dir(shard_id, name, self.cas.as_ref())? else {
+                return Err(FsError::NotFound);
+            };
+            let entry_ref = leaf.entry(entry_idx);
+            let inline_off = find_inline_off(&leaf, entry_idx);
+
+            // Pre-load ExtentShard outside the mount lock if chunked.
+            let extent = if entry_ref.kind == EntryKind::File
+                && (entry_ref.flags & ENTRY_FLAG_CHUNKED) != 0
+            {
+                Some(
+                    self.cas
+                        .ensure_extent_shard(entry_ref.target_id, Some(entry_ref.size))?,
+                )
+            } else {
+                None
+            };
+
+            // Re-acquire write lock, verify epoch/overlay hasn't raced, and instantiate atomically.
+            let mut g = self.inner.write();
+            if g.base_epoch != epoch {
+                continue;
+            }
+            match g.resolve_overlay_entry(parent_ino, name) {
+                OverlayLookup::Found(ino) => {
+                    let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+                    return Ok((ino, rec.live_attrs()));
+                }
+                OverlayLookup::Whiteout | OverlayLookup::OpaqueStop => {
+                    return Err(FsError::NotFound);
+                }
+                OverlayLookup::Fallthrough => {}
+            }
+            if let Some(&existing_ino) = g.dentries.get(&(parent_ino, name.to_vec())) {
+                if let Some(rec) = g.inodes.get(&existing_ino) {
+                    if !rec.unlinked {
+                        return Ok((existing_ino, rec.live_attrs()));
+                    }
+                }
+            }
+
+            let ino = g.deterministic_base_ino(parent_ino, leaf.id(), entry_idx);
+            let state = match entry_ref.kind {
+                EntryKind::Dir => InodeState::Dir {
+                    base_shard: Some(entry_ref.target_id),
+                    attrs: InodeAttrs::dir(entry_ref.mode, entry_ref.mtime_ns),
+                    meta_dirty: false,
+                },
+                EntryKind::Symlink => InodeState::Symlink {
+                    target: Arc::from(entry_ref.inline_data.unwrap_or(&[])),
+                    attrs: InodeAttrs::symlink(entry_ref.size, entry_ref.mtime_ns),
+                },
+                EntryKind::File => {
+                    let attrs = InodeAttrs::file(entry_ref.mode, entry_ref.size, entry_ref.mtime_ns);
+                    let backing = if (entry_ref.flags & ENTRY_FLAG_INLINE) != 0 {
+                        FileBacking::BaseInline {
+                            shard: Arc::clone(&leaf),
+                            inline_off,
+                            size: entry_ref.size as u32,
+                            content_id: entry_ref.target_id,
+                        }
+                    } else if let Some(ext) = extent {
+                        FileBacking::Chunked {
+                            base_extent: ext,
+                            dirty_chunks: HashMap::new(),
+                            logical_size: entry_ref.size,
+                        }
+                    } else {
+                        FileBacking::BaseBlob {
+                            content_id: entry_ref.target_id,
+                            size: entry_ref.size,
+                        }
+                    };
+                    InodeState::File {
+                        backing,
+                        attrs,
+                        meta_dirty: false,
+                    }
+                }
+                EntryKind::RadixChild => return Err(FsError::InvalidArg("unexpected RadixChild")),
+            };
+
+            let attrs = state.attrs();
+            g.inodes.insert(ino, InodeRecord::new(ino, state));
+            g.dentries.insert((parent_ino, name.to_vec()), ino);
+            g.parent_of.insert(ino, (parent_ino, name.to_vec()));
+            return Ok((ino, attrs));
+        }
+    }
+
+    pub fn inc_lookup(&self, ino: InodeId) {
+        if let Some(rec) = self.inner.write().inodes.get_mut(&ino) {
+            rec.nlookup = rec.nlookup.saturating_add(1);
+        }
+    }
+
+    pub fn forget(&self, ino: InodeId, nlookup: u64) {
+        if ino == ROOT_INO {
+            return;
+        }
+        let mut scratch_to_remove: Vec<PathBuf> = Vec::new();
+        {
+            let mut g = self.inner.write();
+            if let Some(rec) = g.inodes.get_mut(&ino) {
+                rec.nlookup = rec.nlookup.saturating_sub(nlookup);
+                if rec.unlinked && rec.nlookup == 0 && rec.open_handles == 0 {
+                    if let Some(removed) = g.inodes.remove(&ino) {
+                        collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                    }
+                }
+            }
+        }
+        for p in scratch_to_remove {
+            self.scratch.remove_scratch_file(&p);
+        }
+    }
+
+    pub fn open_handle(&self, ino: InodeId, writable: bool, truncate: bool) -> Result<OpenFileBacking, FsError> {
+        if writable || truncate {
+            if self.cfg.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            if truncate {
+                self.truncate_file_internal(ino, 0)?;
+            } else {
+                self.ensure_writable_file(ino)?;
+            }
+        }
+
+        let backing_snapshot = {
+            let mut g = self.inner.write();
+            let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File { backing, .. } => {
+                    rec.open_handles += 1;
+                    backing.clone()
+                }
+                InodeState::Dir { .. } => return Err(FsError::IsDir),
+                InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot open symlink")),
+            }
+        };
+
+        match backing_snapshot {
+            FileBacking::BaseInline {
+                shard,
+                inline_off,
+                size,
+                ..
+            } => Ok(OpenFileBacking::Inline {
+                shard,
+                inline_off,
+                size,
+            }),
+            FileBacking::BaseBlob { content_id, size } => {
+                match self.cas.ensure_blob(content_id) {
+                    Ok(cas_fd) => Ok(OpenFileBacking::CasBlob {
+                        cas_fd,
+                        content_id,
+                        size,
+                    }),
+                    Err(e) => {
+                        self.release_handle(ino);
+                        Err(FsError::Cas(e))
+                    }
+                }
+            }
+            FileBacking::Chunked { .. } => Ok(OpenFileBacking::Chunked),
+            FileBacking::DirtyScratch { file, .. } => Ok(OpenFileBacking::DirtyScratch { file }),
+        }
+    }
+
+    pub fn release_handle(&self, ino: InodeId) {
+        let mut scratch_to_remove: Vec<PathBuf> = Vec::new();
+        {
+            let mut g = self.inner.write();
+            if let Some(rec) = g.inodes.get_mut(&ino) {
+                rec.open_handles = rec.open_handles.saturating_sub(1);
+                if rec.unlinked && rec.nlookup == 0 && rec.open_handles == 0 {
+                    if let Some(removed) = g.inodes.remove(&ino) {
+                        collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                    }
+                }
+            }
+        }
+        for p in scratch_to_remove {
+            self.scratch.remove_scratch_file(&p);
+        }
+    }
+
+    pub fn getattr(&self, ino: InodeId) -> Result<InodeAttrs, FsError> {
+        let g = self.inner.read();
+        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+        Ok(rec.live_attrs())
+    }
+
+    pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>, FsError> {
+        let g = self.inner.read();
+        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+        match &rec.state {
+            InodeState::Symlink { target, .. } => Ok(target.to_vec()),
+            _ => Err(FsError::InvalidArg("not a symlink")),
+        }
+    }
+
+    /// Metadata-only `chmod`/`utimens` does NOT copy file data; `size=Some(0)` uses O(1) truncate.
+    pub fn setattr(
+        &self,
+        ino: InodeId,
+        mode: Option<u32>,
+        size: Option<u64>,
+        mtime_ns: Option<i64>,
+    ) -> Result<InodeAttrs, FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        if let Some(new_size) = size {
+            self.truncate_file_internal(ino, new_size)?;
+        }
+        let mut g = self.inner.write();
+        let (unlinked, live_attrs) = {
+            let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+            if let Some(m) = mode {
+                rec.state.attrs_mut().mode = m & 0o7777;
+            }
+            if let Some(mt) = mtime_ns {
+                rec.state.attrs_mut().mtime_ns = mt;
+            }
+            if mode.is_some() || mtime_ns.is_some() {
+                match &mut rec.state {
+                    InodeState::File { meta_dirty, .. } | InodeState::Dir { meta_dirty, .. } => {
+                        *meta_dirty = true;
+                    }
+                    InodeState::Symlink { .. } => {}
+                }
+            }
+            (rec.unlinked, rec.live_attrs())
+        };
+        if (mode.is_some() || mtime_ns.is_some()) && !unlinked {
+            g.active.dirty_inodes.insert(ino);
+        }
+        Ok(live_attrs)
+    }
+
+    pub fn read(&self, ino: InodeId, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let backing = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File { backing, .. } => backing.clone(),
+                InodeState::Dir { .. } => return Err(FsError::IsDir),
+                InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot read symlink")),
+            }
+        };
+
+        match backing {
+            FileBacking::BaseInline {
+                shard,
+                inline_off,
+                size,
+                ..
+            } => {
+                let sz = size as u64;
+                if offset >= sz {
+                    return Ok(Vec::new());
+                }
+                let raw = shard.as_bytes();
+                let pool_off = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+                let start = pool_off + inline_off as usize + offset as usize;
+                let avail = (sz - offset) as usize;
+                let take = avail.min(len);
+                Ok(raw[start..start + take].to_vec())
+            }
+            FileBacking::BaseBlob { content_id, size } => {
+                if offset >= size {
+                    return Ok(Vec::new());
+                }
+                let cas_fd = self.cas.ensure_blob(content_id)?;
+                let want = ((size - offset) as usize).min(len);
+                let mut buf = vec![0u8; want];
+                let n = read_full_at(cas_fd.file(), &mut buf, offset)?;
+                buf.truncate(n);
+                Ok(buf)
+            }
+            FileBacking::DirtyScratch { file, .. } => {
+                let mut buf = vec![0u8; len];
+                let n = read_full_at(&file, &mut buf, offset)?;
+                buf.truncate(n);
+                Ok(buf)
+            }
+            FileBacking::Chunked {
+                base_extent,
+                dirty_chunks,
+                logical_size,
+            } => {
+                if offset >= logical_size {
+                    return Ok(Vec::new());
+                }
+                let want = ((logical_size - offset) as usize).min(len);
+                let mut out = vec![0u8; want];
+                let cs = base_extent.chunk_size() as u64;
+                let mut done = 0usize;
+
+                while done < want {
+                    let cur_off = offset + done as u64;
+                    let chunk_idx = (cur_off / cs) as usize;
+                    let in_chunk_off = cur_off % cs;
+                    let chunk_rem = (cs - in_chunk_off) as usize;
+                    let take = chunk_rem.min(want - done);
+
+                    if let Some((dirty_f, _)) = dirty_chunks.get(&(chunk_idx as u32)) {
+                        let n = read_full_at(dirty_f, &mut out[done..done + take], in_chunk_off)?;
+                        // Unwritten tail inside a sparse dirty chunk stays zeroed.
+                        if n < take {
+                            out[done + n..done + take].fill(0);
+                        }
+                    } else if chunk_idx < base_extent.chunk_count() {
+                        let cid = base_extent.chunk_id(chunk_idx);
+                        if cid.is_zero() {
+                            out[done..done + take].fill(0);
+                        } else {
+                            let cas_fd = self.cas.ensure_blob(cid)?;
+                            let n =
+                                read_full_at(cas_fd.file(), &mut out[done..done + take], in_chunk_off)?;
+                            if n < take {
+                                out[done + n..done + take].fill(0);
+                            }
+                        }
+                    } else {
+                        out[done..done + take].fill(0);
+                    }
+                    done += take;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn write(&self, ino: InodeId, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        // Handle Chunked files via per-chunk CoW without hydrating the whole file!
+        let is_chunked = {
+            let g = self.inner.read();
+            matches!(
+                g.inodes.get(&ino).map(|r| &r.state),
+                Some(InodeState::File {
+                    backing: FileBacking::Chunked { .. },
+                    ..
+                })
+            )
+        };
+        if is_chunked {
+            return self.write_chunked(ino, offset, data);
+        }
+
+        let file = self.ensure_writable_file(ino)?;
+        write_full_at(&file, data, offset)?;
+        let new_end = offset + data.len() as u64;
+        let now = InodeAttrs::now_ns();
+        {
+            let mut g = self.inner.write();
+            if let Some(rec) = g.inodes.get_mut(&ino) {
+                let a = rec.state.attrs_mut();
+                if new_end > a.size {
+                    a.size = new_end;
+                }
+                a.mtime_ns = now;
+                if !rec.unlinked {
+                    g.active.dirty_inodes.insert(ino);
+                }
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn write_chunked(&self, ino: InodeId, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let base_extent = {
+            let g = self.inner.read();
+            match &g.inodes.get(&ino).ok_or(FsError::NotFound)?.state {
+                InodeState::File {
+                    backing: FileBacking::Chunked { base_extent, .. },
+                    ..
+                } => Arc::clone(base_extent),
+                _ => return Err(FsError::InvalidArg("expected chunked file")),
+            }
+        };
+
+        let cs = base_extent.chunk_size() as u64;
+        let mut done = 0usize;
+        while done < data.len() {
+            let cur_off = offset + done as u64;
+            let chunk_idx = (cur_off / cs) as u32;
+            let in_chunk_off = cur_off % cs;
+            let take = ((cs - in_chunk_off) as usize).min(data.len() - done);
+
+            let chunk_file = self.ensure_dirty_chunk(ino, &base_extent, chunk_idx)?;
+            write_full_at(&chunk_file, &data[done..done + take], in_chunk_off)?;
+            done += take;
+        }
+
+        let new_end = offset + data.len() as u64;
+        let now = InodeAttrs::now_ns();
+        {
+            let mut g = self.inner.write();
+            if let Some(rec) = g.inodes.get_mut(&ino) {
+                if let InodeState::File {
+                    backing: FileBacking::Chunked { logical_size, .. },
+                    attrs,
+                    ..
+                } = &mut rec.state
+                {
+                    if new_end > *logical_size {
+                        *logical_size = new_end;
+                    }
+                    attrs.size = *logical_size;
+                    attrs.mtime_ns = now;
+                }
+                if !rec.unlinked {
+                    g.active.dirty_inodes.insert(ino);
+                }
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn ensure_dirty_chunk(
+        &self,
+        ino: InodeId,
+        base_extent: &merklefs_format::ValidatedExtent,
+        chunk_idx: u32,
+    ) -> Result<Arc<File>, FsError> {
+        {
+            let g = self.inner.read();
+            if let Some(InodeRecord {
+                state:
+                    InodeState::File {
+                        backing: FileBacking::Chunked { dirty_chunks, .. },
+                        ..
+                    },
+                ..
+            }) = g.inodes.get(&ino)
+            {
+                if let Some((f, _)) = dirty_chunks.get(&chunk_idx) {
+                    return Ok(Arc::clone(f));
+                }
+            }
+        }
+
+        // Copy up only this single 4 MiB chunk outside the mount lock!
+        let (file, path) = if (chunk_idx as usize) < base_extent.chunk_count() {
+            let cid = base_extent.chunk_id(chunk_idx as usize);
+            let clen = base_extent.chunk_len(chunk_idx as usize) as u64;
+            if cid.is_zero() {
+                let (f, p, _) = self.scratch.create_empty("chunk", ino)?;
+                f.set_len(clen)?;
+                (f, p)
+            } else {
+                let cas_fd = self.cas.ensure_blob(cid)?;
+                let (f, p, _, reflinked) =
+                    self.scratch
+                        .clone_from_file("chunk", ino, cas_fd.file(), clen)?;
+                if reflinked {
+                    self.cow_reflinks.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.cow_copies.fetch_add(1, Ordering::Relaxed);
+                }
+                (f, p)
+            }
+        } else {
+            let (f, p, _) = self.scratch.create_empty("chunk", ino)?;
+            (f, p)
+        };
+
+        let mut g = self.inner.write();
+        let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+        let unlinked = rec.unlinked;
+        if let InodeState::File {
+            backing: FileBacking::Chunked { dirty_chunks, .. },
+            ..
+        } = &mut rec.state
+        {
+            if let Some((existing, _)) = dirty_chunks.get(&chunk_idx) {
+                self.scratch.remove_scratch_file(&path);
+                return Ok(Arc::clone(existing));
+            }
+            dirty_chunks.insert(chunk_idx, (Arc::clone(&file), path));
+        }
+        if !unlinked {
+            g.active.dirty_inodes.insert(ino);
+        }
+        Ok(file)
+    }
+
+    /// Upgrade a `BaseBlob` / `BaseInline` file to `DirtyScratch` in place (preserving `InodeId`!).
+    /// Never resurrects dentries for unlinked open files.
+    fn ensure_writable_file(&self, ino: InodeId) -> Result<Arc<File>, FsError> {
+        let backing = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File {
+                    backing: FileBacking::DirtyScratch { file, .. },
+                    ..
+                } => return Ok(Arc::clone(file)),
+                InodeState::File { backing, .. } => backing.clone(),
+                InodeState::Dir { .. } => return Err(FsError::IsDir),
+                InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot CoW symlink")),
+            }
+        };
+
+        // Perform CoW cloning outside the mount lock.
+        let (new_file, new_path, gen) = match backing {
+            FileBacking::BaseBlob { content_id, size } => {
+                let cas_fd = self.cas.ensure_blob(content_id)?;
+                let (f, p, gen, reflinked) =
+                    self.scratch
+                        .clone_from_file("cow", ino, cas_fd.file(), size)?;
+                if reflinked {
+                    self.cow_reflinks.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.cow_copies.fetch_add(1, Ordering::Relaxed);
+                }
+                (f, p, gen)
+            }
+            FileBacking::BaseInline {
+                shard,
+                inline_off,
+                size,
+                ..
+            } => {
+                let (f, p, gen) = self.scratch.create_empty("cow", ino)?;
+                let raw = shard.as_bytes();
+                let pool_off = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+                let start = pool_off + inline_off as usize;
+                write_full_at(&f, &raw[start..start + size as usize], 0)?;
+                (f, p, gen)
+            }
+            FileBacking::DirtyScratch { file, .. } => return Ok(file),
+            FileBacking::Chunked { .. } => {
+                return Err(FsError::InvalidArg("use chunked write path"))
+            }
+        };
+
+        let mut g = self.inner.write();
+        let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+        let unlinked = rec.unlinked;
+        if let InodeState::File {
+            backing: FileBacking::DirtyScratch { file, .. },
+            ..
+        } = &rec.state
+        {
+            // Another thread completed CoW while we cloned; discard ours.
+            let existing = Arc::clone(file);
+            self.scratch.remove_scratch_file(&new_path);
+            return Ok(existing);
+        }
+        if let InodeState::File { backing, .. } = &mut rec.state {
+            *backing = FileBacking::DirtyScratch {
+                file: Arc::clone(&new_file),
+                scratch_path: new_path,
+                generation: gen,
+            };
+        }
+        if !unlinked {
+            g.active.dirty_inodes.insert(ino);
+            if let Some((parent, name)) = g.parent_of.get(&ino).cloned() {
+                g.active
+                    .entries
+                    .entry((parent, name))
+                    .or_insert(DeltaEntry::Present(ino));
+            }
+        }
+        Ok(new_file)
+    }
+
+    fn truncate_file_internal(&self, ino: InodeId, new_size: u64) -> Result<(), FsError> {
+        let now = InodeAttrs::now_ns();
+        if new_size == 0 {
+            // O(1) truncate(0): allocate an empty scratch file without cloning old bytes!
+            let (f, p, gen) = self.scratch.create_empty("trunc", ino)?;
+            let mut old_paths = Vec::new();
+            {
+                let mut g = self.inner.write();
+                let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+                let unlinked = rec.unlinked;
+                match &mut rec.state {
+                    InodeState::File { backing, attrs, .. } => {
+                        if let FileBacking::DirtyScratch { file, .. } = backing {
+                            file.set_len(0)?;
+                            attrs.size = 0;
+                            attrs.mtime_ns = now;
+                            self.scratch.remove_scratch_file(&p);
+                        } else {
+                            let old = std::mem::replace(
+                                backing,
+                                FileBacking::DirtyScratch {
+                                    file: f,
+                                    scratch_path: p,
+                                    generation: gen,
+                                },
+                            );
+                            if let FileBacking::Chunked { dirty_chunks, .. } = old {
+                                for (_, cp) in dirty_chunks.into_values() {
+                                    old_paths.push(cp);
+                                }
+                            }
+                            attrs.size = 0;
+                            attrs.mtime_ns = now;
+                        }
+                    }
+                    InodeState::Dir { .. } => {
+                        self.scratch.remove_scratch_file(&p);
+                        return Err(FsError::IsDir);
+                    }
+                    InodeState::Symlink { .. } => {
+                        self.scratch.remove_scratch_file(&p);
+                        return Err(FsError::InvalidArg("cannot truncate symlink"));
+                    }
+                }
+                if !unlinked {
+                    g.active.dirty_inodes.insert(ino);
+                    if let Some((parent, name)) = g.parent_of.get(&ino).cloned() {
+                        g.active
+                            .entries
+                            .entry((parent, name))
+                            .or_insert(DeltaEntry::Present(ino));
+                    }
+                }
+            }
+            for op in old_paths {
+                self.scratch.remove_scratch_file(&op);
+            }
+            return Ok(());
+        }
+
+        // Non-zero truncate: handle chunked vs regular file.
+        let is_chunked = {
+            let g = self.inner.read();
+            matches!(
+                g.inodes.get(&ino).map(|r| &r.state),
+                Some(InodeState::File {
+                    backing: FileBacking::Chunked { .. },
+                    ..
+                })
+            )
+        };
+        if is_chunked {
+            let mut g = self.inner.write();
+            let rec = g.inodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+            let unlinked = rec.unlinked;
+            if let InodeState::File {
+                backing:
+                    FileBacking::Chunked {
+                        base_extent,
+                        dirty_chunks,
+                        logical_size,
+                    },
+                attrs,
+                ..
+            } = &mut rec.state
+            {
+                let cs = base_extent.chunk_size() as u64;
+                let keep_chunks = new_size.div_ceil(cs) as u32;
+                dirty_chunks.retain(|&idx, _| idx < keep_chunks);
+                *logical_size = new_size;
+                attrs.size = new_size;
+                attrs.mtime_ns = now;
+            }
+            if !unlinked {
+                g.active.dirty_inodes.insert(ino);
+            }
+            return Ok(());
+        }
+
+        let file = self.ensure_writable_file(ino)?;
+        file.set_len(new_size)?;
+        let mut g = self.inner.write();
+        if let Some(rec) = g.inodes.get_mut(&ino) {
+            let a = rec.state.attrs_mut();
+            a.size = new_size;
+            a.mtime_ns = now;
+            if !rec.unlinked {
+                g.active.dirty_inodes.insert(ino);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+        mode: u32,
+    ) -> Result<(InodeId, InodeAttrs), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid filename"))?;
+        if self.lookup(parent_ino, name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let now = InodeAttrs::now_ns();
+        let ino = {
+            let mut g = self.inner.write();
+            if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
+                return Err(FsError::NotDir);
+            }
+            g.alloc_synthetic_ino()
+        };
+        let (file, path, gen) = self.scratch.create_empty("new", ino)?;
+        let attrs = InodeAttrs::file(mode, 0, now);
+
+        let mut g = self.inner.write();
+        if matches!(
+            g.resolve_overlay_entry(parent_ino, name),
+            OverlayLookup::Found(_)
+        ) {
+            self.scratch.remove_scratch_file(&path);
+            return Err(FsError::AlreadyExists);
+        }
+        g.inodes.insert(
+            ino,
+            InodeRecord::new(
+                ino,
+                InodeState::File {
+                    backing: FileBacking::DirtyScratch {
+                        file,
+                        scratch_path: path,
+                        generation: gen,
+                    },
+                    attrs,
+                    meta_dirty: false,
+                },
+            ),
+        );
+        g.active
+            .entries
+            .insert((parent_ino, name.to_vec()), DeltaEntry::Present(ino));
+        g.active.dirty_inodes.insert(ino);
+        g.dentries.insert((parent_ino, name.to_vec()), ino);
+        g.parent_of.insert(ino, (parent_ino, name.to_vec()));
+        g.bump_dir_mtime(parent_ino);
+        Ok((ino, attrs))
+    }
+
+    pub fn mkdir(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+        mode: u32,
+    ) -> Result<(InodeId, InodeAttrs), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid dirname"))?;
+        if self.lookup(parent_ino, name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let now = InodeAttrs::now_ns();
+        let mut g = self.inner.write();
+        if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
+            return Err(FsError::NotDir);
+        }
+        if matches!(
+            g.resolve_overlay_entry(parent_ino, name),
+            OverlayLookup::Found(_)
+        ) {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let ino = g.alloc_synthetic_ino();
+        let attrs = InodeAttrs::dir(mode, now);
+        g.inodes.insert(
+            ino,
+            InodeRecord::new(
+                ino,
+                InodeState::Dir {
+                    base_shard: None,
+                    attrs,
+                    meta_dirty: false,
+                },
+            ),
+        );
+        // Mark newly created dir opaque so lower-layer entries can never leak into it.
+        g.active.opaque_dirs.insert(ino);
+        g.active
+            .entries
+            .insert((parent_ino, name.to_vec()), DeltaEntry::Present(ino));
+        g.active.dirty_inodes.insert(ino);
+        g.dentries.insert((parent_ino, name.to_vec()), ino);
+        g.parent_of.insert(ino, (parent_ino, name.to_vec()));
+        g.bump_dir_mtime(parent_ino);
+        Ok((ino, attrs))
+    }
+
+    pub fn symlink(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<(InodeId, InodeAttrs), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid symlink name"))?;
+        if target.is_empty() || target.len() > merklefs_format::INLINE_MAX_BYTES {
+            return Err(FsError::InvalidArg("invalid symlink target length"));
+        }
+        if self.lookup(parent_ino, name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let now = InodeAttrs::now_ns();
+        let mut g = self.inner.write();
+        if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
+            return Err(FsError::NotDir);
+        }
+        let ino = g.alloc_synthetic_ino();
+        let attrs = InodeAttrs::symlink(target.len() as u64, now);
+        g.inodes.insert(
+            ino,
+            InodeRecord::new(
+                ino,
+                InodeState::Symlink {
+                    target: Arc::from(target),
+                    attrs,
+                },
+            ),
+        );
+        g.active
+            .entries
+            .insert((parent_ino, name.to_vec()), DeltaEntry::Present(ino));
+        g.active.dirty_inodes.insert(ino);
+        g.dentries.insert((parent_ino, name.to_vec()), ino);
+        g.parent_of.insert(ino, (parent_ino, name.to_vec()));
+        g.bump_dir_mtime(parent_ino);
+        Ok((ino, attrs))
+    }
+
+    pub fn unlink(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let (target_ino, attrs) = self.lookup(parent_ino, name)?;
+        if attrs.kind == EntryKind::Dir {
+            return Err(FsError::IsDir);
+        }
+
+        let mut scratch_to_remove = Vec::new();
+        {
+            let mut g = self.inner.write();
+            g.active
+                .entries
+                .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
+            g.dentries.remove(&(parent_ino, name.to_vec()));
+            g.parent_of.remove(&target_ino);
+            g.active.dirty_inodes.remove(&target_ino);
+            if let Some(rec) = g.inodes.get_mut(&target_ino) {
+                rec.unlinked = true;
+                if rec.nlookup == 0 && rec.open_handles == 0 {
+                    if let Some(removed) = g.inodes.remove(&target_ino) {
+                        collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                    }
+                }
+            }
+            g.bump_dir_mtime(parent_ino);
+        }
+        for p in scratch_to_remove {
+            self.scratch.remove_scratch_file(&p);
+        }
+        Ok(())
+    }
+
+    pub fn rmdir(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let (target_ino, attrs) = self.lookup(parent_ino, name)?;
+        if attrs.kind != EntryKind::Dir {
+            return Err(FsError::NotDir);
+        }
+        if !self.is_dir_empty(target_ino)? {
+            return Err(FsError::NotEmpty);
+        }
+
+        let mut g = self.inner.write();
+        g.active
+            .entries
+            .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
+        g.dentries.remove(&(parent_ino, name.to_vec()));
+        g.parent_of.remove(&target_ino);
+        g.active.dirty_inodes.remove(&target_ino);
+        if let Some(rec) = g.inodes.get_mut(&target_ino) {
+            rec.unlinked = true;
+            if rec.nlookup == 0 && rec.open_handles == 0 {
+                g.inodes.remove(&target_ino);
+            }
+        }
+        g.bump_dir_mtime(parent_ino);
+        Ok(())
+    }
+
+    /// O(1) directory & file rename with full cycle detection and POSIX replacement checks.
+    pub fn rename(
+        &self,
+        old_parent: InodeId,
+        old_name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+    ) -> Result<(), FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        validate_entry_name(old_name).map_err(|_| FsError::InvalidArg("invalid old_name"))?;
+        validate_entry_name(new_name).map_err(|_| FsError::InvalidArg("invalid new_name"))?;
+
+        let (src_ino, src_attrs) = self.lookup(old_parent, old_name)?;
+        if old_parent == new_parent && old_name == new_name {
+            return Ok(());
+        }
+
+        // Check destination outside lock if present.
+        let dst_opt = match self.lookup(new_parent, new_name) {
+            Ok(v) => Some(v),
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some((dst_ino, dst_attrs)) = dst_opt {
+            if dst_ino == src_ino {
+                return Ok(());
+            }
+            if src_attrs.kind == EntryKind::Dir && dst_attrs.kind != EntryKind::Dir {
+                return Err(FsError::NotDir);
+            }
+            if src_attrs.kind != EntryKind::Dir && dst_attrs.kind == EntryKind::Dir {
+                return Err(FsError::IsDir);
+            }
+            if dst_attrs.kind == EntryKind::Dir && !self.is_dir_empty(dst_ino)? {
+                return Err(FsError::NotEmpty);
+            }
+        }
+
+        let mut scratch_to_remove = Vec::new();
+        {
+            let mut g = self.inner.write();
+            if src_attrs.kind == EntryKind::Dir && g.is_ancestor(src_ino, new_parent) {
+                return Err(FsError::InvalidArg("cannot rename directory into its own descendant"));
+            }
+
+            if let Some((dst_ino, _)) = dst_opt {
+                g.parent_of.remove(&dst_ino);
+                g.active.dirty_inodes.remove(&dst_ino);
+                if let Some(rec) = g.inodes.get_mut(&dst_ino) {
+                    rec.unlinked = true;
+                    if rec.nlookup == 0 && rec.open_handles == 0 {
+                        if let Some(removed) = g.inodes.remove(&dst_ino) {
+                            collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                        }
+                    }
+                }
+            }
+
+            g.active
+                .entries
+                .insert((old_parent, old_name.to_vec()), DeltaEntry::Whiteout);
+            g.dentries.remove(&(old_parent, old_name.to_vec()));
+
+            let new_entry = match &g.inodes.get(&src_ino).map(|r| &r.state) {
+                Some(InodeState::Dir {
+                    base_shard: Some(sid),
+                    ..
+                }) => DeltaEntry::SubtreeBind {
+                    ino: src_ino,
+                    shard_id: *sid,
+                },
+                _ => DeltaEntry::Present(src_ino),
+            };
+            g.active
+                .entries
+                .insert((new_parent, new_name.to_vec()), new_entry);
+            g.dentries.insert((new_parent, new_name.to_vec()), src_ino);
+            g.parent_of.insert(src_ino, (new_parent, new_name.to_vec()));
+            g.active.dirty_inodes.insert(src_ino);
+            g.bump_dir_mtime(old_parent);
+            if new_parent != old_parent {
+                g.bump_dir_mtime(new_parent);
+            }
+        }
+        for p in scratch_to_remove {
+            self.scratch.remove_scratch_file(&p);
+        }
+        Ok(())
+    }
+
+    /// Pin a merged, mutation-stable `DirHandle` for `dir_ino` with `.` (1) and `..` (2).
+    pub fn opendir(&self, dir_ino: InodeId) -> Result<DirHandle, FsError> {
+        let (parent_ino, base_shard, frozen_opt, active_opaque, active_entries, frozen_opaque) = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+            let InodeState::Dir { base_shard, .. } = &rec.state else {
+                return Err(FsError::NotDir);
+            };
+            let parent_ino = g.parent_of.get(&dir_ino).map(|(p, _)| *p).unwrap_or(ROOT_INO);
+            let active_opaque = g.active.opaque_dirs.contains(&dir_ino);
+            let active_entries: Vec<(Vec<u8>, DeltaEntry)> = g
+                .active
+                .entries
+                .iter()
+                .filter(|((p, _), _)| *p == dir_ino)
+                .map(|((_, n), e)| (n.clone(), e.clone()))
+                .collect();
+            let frozen_opt = g.frozen.clone();
+            let frozen_opaque = frozen_opt
+                .as_ref()
+                .is_some_and(|f| f.opaque_dirs.contains(&dir_ino));
+            (
+                parent_ino,
+                *base_shard,
+                frozen_opt,
+                active_opaque,
+                active_entries,
+                frozen_opaque,
+            )
+        };
+
+        let mut merged: BTreeMap<Vec<u8>, (InodeId, EntryKind)> = BTreeMap::new();
+
+        // 1. Base shard entries (unless opaque in active or frozen).
+        if !active_opaque && !frozen_opaque {
+            if let Some(sid) = base_shard {
+                let mut cursor = ProllyCursor::new(sid, self.cas.as_ref())?;
+                while let Some((leaf, idx)) = cursor.next_entry(self.cas.as_ref())? {
+                    let e = leaf.entry(idx);
+                    // Lookup or compute deterministic base inode ID without leaking locks.
+                    let ino = {
+                        let mut g = self.inner.write();
+                        let key = (dir_ino, e.name.to_vec());
+                        if let Some(&existing) = g.dentries.get(&key) {
+                            existing
+                        } else {
+                            let id = g.deterministic_base_ino(dir_ino, leaf.id(), idx);
+                            g.dentries.insert(key, id);
+                            id
+                        }
+                    };
+                    merged.insert(e.name.to_vec(), (ino, e.kind));
+                }
+            }
+        }
+
+        // 2. Frozen overlay (unless opaque in active).
+        if !active_opaque {
+            if let Some(ref frozen) = frozen_opt {
+                for ((p, name), ent) in &frozen.entries {
+                    if *p != dir_ino {
+                        continue;
+                    }
+                    match ent {
+                        DeltaEntry::Whiteout => {
+                            merged.remove(name);
+                        }
+                        DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => {
+                            let kind = frozen
+                                .frozen_inodes
+                                .get(ino)
+                                .map(frozen_inode_kind)
+                                .unwrap_or(EntryKind::File);
+                            merged.insert(name.clone(), (*ino, kind));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Active overlay.
+        {
+            let g = self.inner.read();
+            for (name, ent) in active_entries {
+                match ent {
+                    DeltaEntry::Whiteout => {
+                        merged.remove(&name);
+                    }
+                    DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => {
+                        let kind = g
+                            .inodes
+                            .get(&ino)
+                            .map(|r| r.state.kind())
+                            .unwrap_or(EntryKind::File);
+                        merged.insert(name, (ino, kind));
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(merged.len() + 2);
+        entries.push(DirEntryView {
+            ino: dir_ino,
+            cookie: 1,
+            kind: EntryKind::Dir,
+            name: b".".to_vec(),
+        });
+        entries.push(DirEntryView {
+            ino: parent_ino,
+            cookie: 2,
+            kind: EntryKind::Dir,
+            name: b"..".to_vec(),
+        });
+        for (i, (name, (ino, kind))) in merged.into_iter().enumerate() {
+            entries.push(DirEntryView {
+                ino,
+                cookie: (i as u64) + 3,
+                kind,
+                name,
+            });
+        }
+        Ok(DirHandle { entries })
+    }
+
+    fn is_dir_empty(&self, dir_ino: InodeId) -> Result<bool, FsError> {
+        let handle = self.opendir(dir_ino)?;
+        // Only `.` and `..` means empty!
+        Ok(handle.entries.len() <= 2)
+    }
+
+    /// Phase 1 of `SNAPSHOT`: Seal `active` into an immutable `FrozenLayer` via private
+    /// `FICLONE` scratch clones (NO `fsync` under lock!), and immediately install an empty `active`.
+    pub fn seal_snapshot(&self) -> Result<Arc<FrozenLayer>, FsError> {
+        let mut g = self.inner.write();
+        if g.frozen.is_some() {
+            return Err(FsError::Busy("a snapshot is already in progress on this mount"));
+        }
+
+        let base_epoch = g.base_epoch;
+        let frozen_gen = g.next_frozen_gen;
+        g.next_frozen_gen += 1;
+        let base_root = g.base_root;
+
+        // Collect all inodes referenced by `active` (entries, dirty_inodes, and their ancestors).
+        let mut needed_inodes: HashSet<InodeId> = HashSet::new();
+        needed_inodes.insert(ROOT_INO);
+        for (&(parent, _), ent) in &g.active.entries {
+            needed_inodes.insert(parent);
+            match ent {
+                DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => {
+                    needed_inodes.insert(*ino);
+                }
+                DeltaEntry::Whiteout => {}
+            }
+        }
+        for &ino in &g.active.dirty_inodes {
+            needed_inodes.insert(ino);
+        }
+        // Walk all needed inodes up to ROOT_INO so ancestor Dir records are captured too.
+        let initial: Vec<InodeId> = needed_inodes.iter().copied().collect();
+        for start in initial {
+            let mut cur = start;
+            while cur != ROOT_INO {
+                if let Some(&(parent, _)) = g.parent_of.get(&cur) {
+                    needed_inodes.insert(parent);
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut frozen_inodes: HashMap<InodeId, FrozenInode> = HashMap::new();
+        let mut unlinked_set: HashSet<InodeId> = HashSet::new();
+        for ino in needed_inodes {
+            let Some(rec) = g.inodes.get(&ino) else {
+                continue;
+            };
+            if rec.unlinked {
+                unlinked_set.insert(ino);
+                continue;
+            }
+            let live_attrs = rec.live_attrs();
+            let fi = match &rec.state {
+                InodeState::Dir { base_shard, .. } => FrozenInode::Dir {
+                    base_shard: *base_shard,
+                    attrs: live_attrs,
+                },
+                InodeState::Symlink { target, .. } => FrozenInode::Symlink {
+                    target: Arc::clone(target),
+                    attrs: live_attrs,
+                },
+                InodeState::File { backing, .. } => match backing {
+                    FileBacking::BaseBlob { content_id, .. } => FrozenInode::FileBaseBlob {
+                        content_id: *content_id,
+                        attrs: live_attrs,
+                    },
+                    FileBacking::BaseInline {
+                        shard,
+                        inline_off,
+                        size,
+                        content_id,
+                    } => FrozenInode::FileBaseInline {
+                        shard: Arc::clone(shard),
+                        inline_off: *inline_off,
+                        size: *size,
+                        content_id: *content_id,
+                        attrs: live_attrs,
+                    },
+                    FileBacking::DirtyScratch { file, .. } => {
+                        let len = file.metadata()?.len();
+                        let (clone_file, clone_path, _, reflinked) =
+                            self.scratch.clone_from_file("snap", ino, file, len)?;
+                        if reflinked {
+                            self.cow_reflinks.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.cow_copies.fetch_add(1, Ordering::Relaxed);
+                        }
+                        FrozenInode::FileScratch {
+                            clone_file,
+                            clone_path,
+                            attrs: live_attrs,
+                        }
+                    }
+                    FileBacking::Chunked {
+                        base_extent,
+                        dirty_chunks,
+                        logical_size,
+                    } => {
+                        let mut cloned_chunks = HashMap::with_capacity(dirty_chunks.len());
+                        for (&cidx, (cf, _)) in dirty_chunks {
+                            let clen = cf.metadata()?.len();
+                            let (c_file, c_path, _, _) =
+                                self.scratch.clone_from_file("snapc", ino, cf, clen)?;
+                            cloned_chunks.insert(cidx, (c_file, c_path));
+                        }
+                        FrozenInode::FileChunked {
+                            base_extent: Arc::clone(base_extent),
+                            dirty_chunks: cloned_chunks,
+                            logical_size: *logical_size,
+                            attrs: live_attrs,
+                        }
+                    }
+                },
+            };
+            frozen_inodes.insert(ino, fi);
+        }
+
+        let sealed_active = std::mem::take(&mut g.active);
+        let frozen = Arc::new(FrozenLayer {
+            base_epoch,
+            frozen_gen,
+            base_root,
+            entries: sealed_active.entries,
+            opaque_dirs: sealed_active.opaque_dirs,
+            dirty_inodes: sealed_active.dirty_inodes,
+            frozen_inodes,
+            parent_of: g.parent_of.clone(),
+            unlinked: unlinked_set,
+        });
+        g.frozen = Some(Arc::clone(&frozen));
+        Ok(frozen)
+    }
+
+    /// Phase 3 of `SNAPSHOT`: Atomically commit a `RebasePlan`, preserving exact `st_ino`
+    /// and keeping any post-seal `active` mutations untouched.
+    pub fn advance_base(&self, plan: RebasePlan) -> Result<bool, FsError> {
+        let mut old_scratch_paths = Vec::new();
+        {
+            let mut g = self.inner.write();
+            let Some(ref frozen) = g.frozen else {
+                return Ok(false);
+            };
+            if g.base_epoch != plan.base_epoch || frozen.frozen_gen != plan.frozen_gen {
+                return Ok(false);
+            }
+
+            g.base_root = plan.new_base_root;
+            g.base_epoch += 1;
+
+            for (dir_ino, new_shard) in plan.dir_rebases {
+                let still_dirty = g.active.dirty_inodes.contains(&dir_ino);
+                if let Some(rec) = g.inodes.get_mut(&dir_ino) {
+                    if let InodeState::Dir {
+                        base_shard,
+                        meta_dirty,
+                        ..
+                    } = &mut rec.state
+                    {
+                        *base_shard = Some(new_shard);
+                        if !still_dirty {
+                            *meta_dirty = false;
+                        }
+                    }
+                }
+            }
+
+            // Promote frozen files back to BaseFile ONLY if NOT re-dirtied in `active`!
+            for (file_ino, promoted) in plan.file_rebases {
+                if g.active.dirty_inodes.contains(&file_ino) {
+                    continue;
+                }
+                if let Some(rec) = g.inodes.get_mut(&file_ino) {
+                    if rec.unlinked {
+                        continue;
+                    }
+                    let old_state = match promoted {
+                        PromotedFileTarget::BaseBlob {
+                            content_id,
+                            size,
+                            attrs,
+                        } => std::mem::replace(
+                            &mut rec.state,
+                            InodeState::File {
+                                backing: FileBacking::BaseBlob { content_id, size },
+                                attrs,
+                                meta_dirty: false,
+                            },
+                        ),
+                        PromotedFileTarget::BaseInline {
+                            shard,
+                            inline_off,
+                            size,
+                            content_id,
+                            attrs,
+                        } => std::mem::replace(
+                            &mut rec.state,
+                            InodeState::File {
+                                backing: FileBacking::BaseInline {
+                                    shard,
+                                    inline_off,
+                                    size,
+                                    content_id,
+                                },
+                                attrs,
+                                meta_dirty: false,
+                            },
+                        ),
+                        PromotedFileTarget::Chunked { extent, attrs } => {
+                            let sz = extent.file_size();
+                            std::mem::replace(
+                                &mut rec.state,
+                                InodeState::File {
+                                    backing: FileBacking::Chunked {
+                                        base_extent: extent,
+                                        dirty_chunks: HashMap::new(),
+                                        logical_size: sz,
+                                    },
+                                    attrs,
+                                    meta_dirty: false,
+                                },
+                            )
+                        }
+                    };
+                    if rec.open_handles == 0 {
+                        collect_scratch_paths(&old_state, &mut old_scratch_paths);
+                    }
+                }
+            }
+
+            for (parent, name) in plan.removed_bindings {
+                if !g.active.entries.contains_key(&(parent, name.clone())) {
+                    g.dentries.remove(&(parent, name));
+                }
+            }
+            for (parent, name, ino) in plan.retained_bindings {
+                if !g.active.entries.contains_key(&(parent, name.clone())) {
+                    g.dentries.insert((parent, name), ino);
+                }
+            }
+
+            g.frozen = None;
+        }
+        for p in old_scratch_paths {
+            self.scratch.remove_scratch_file(&p);
+        }
+        Ok(true)
+    }
+
+    /// Execute the full 3-phase `SNAPSHOT` (seal -> async materialize -> atomic `ADVANCE_BASE`).
+    pub fn snapshot(&self, pin_name: Option<&str>) -> Result<SnapshotResult, FsError> {
+        let t0 = Instant::now();
+        let frozen = self.seal_snapshot()?;
+        let seal_us = t0.elapsed().as_micros() as u64;
+
+        let t1 = Instant::now();
+        let plan = materialize_snapshot(self.cas.as_ref(), &frozen)?;
+        if let Some(name) = pin_name {
+            self.cas.pin_root(name, plan.new_base_root)?;
+        }
+        let materialize_us = t1.elapsed().as_micros() as u64;
+
+        let new_root_shard_id = plan.new_base_root;
+        let changed_files = plan.changed_files;
+
+        let t2 = Instant::now();
+        self.advance_base(plan)?;
+        let advance_us = t2.elapsed().as_micros() as u64;
+
+        Ok(SnapshotResult {
+            new_root_shard_id,
+            seal_us,
+            materialize_us,
+            advance_us,
+            changed_files,
+        })
+    }
+
+    /// Atomically replace the subtree at `rel_path` with `new_shard_id`, detaching any old
+    /// subtree deltas cleanly so future `SNAPSHOT`s cannot resurrect them.
+    pub fn swap_subtree(
+        &self,
+        rel_path: &[&[u8]],
+        new_shard_id: Hash256,
+    ) -> Result<SwapResult, FsError> {
+        if self.cfg.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        if rel_path.is_empty() {
+            return Err(FsError::InvalidArg("swap_subtree path must not be empty"));
+        }
+        // Validate new shard exists before mutating mount state.
+        let _ = self.cas.ensure_dir_shard(new_shard_id)?;
+
+        // Resolve parent path outside write-lock.
+        let mut parent_ino = ROOT_INO;
+        for &comp in &rel_path[..rel_path.len() - 1] {
+            let (child_ino, attrs) = self.lookup(parent_ino, comp)?;
+            if attrs.kind != EntryKind::Dir {
+                return Err(FsError::NotDir);
+            }
+            parent_ino = child_ino;
+        }
+        let leaf_name = rel_path[rel_path.len() - 1];
+        validate_entry_name(leaf_name).map_err(|_| FsError::InvalidArg("invalid leaf name"))?;
+
+        let old_target = self.lookup(parent_ino, leaf_name).ok().map(|(i, _)| i);
+
+        let now = InodeAttrs::now_ns();
+        let mut g = self.inner.write();
+        if let Some(old_ino) = old_target {
+            g.parent_of.remove(&old_ino);
+            g.active.dirty_inodes.remove(&old_ino);
+            if let Some(rec) = g.inodes.get_mut(&old_ino) {
+                rec.unlinked = true;
+            }
+        }
+
+        let new_ino = g.alloc_synthetic_ino();
+        g.inodes.insert(
+            new_ino,
+            InodeRecord::new(
+                new_ino,
+                InodeState::Dir {
+                    base_shard: Some(new_shard_id),
+                    attrs: InodeAttrs::dir(0o755, now),
+                    meta_dirty: false,
+                },
+            ),
+        );
+        g.active.entries.insert(
+            (parent_ino, leaf_name.to_vec()),
+            DeltaEntry::SubtreeBind {
+                ino: new_ino,
+                shard_id: new_shard_id,
+            },
+        );
+        g.dentries.insert((parent_ino, leaf_name.to_vec()), new_ino);
+        g.parent_of.insert(new_ino, (parent_ino, leaf_name.to_vec()));
+        g.bump_dir_mtime(parent_ino);
+
+        Ok(SwapResult {
+            parent_ino,
+            leaf_name: leaf_name.to_vec(),
+            new_subtree_ino: new_ino,
+        })
+    }
+}
+
+fn frozen_inode_kind(fi: &FrozenInode) -> EntryKind {
+    match fi {
+        FrozenInode::Dir { .. } => EntryKind::Dir,
+        FrozenInode::Symlink { .. } => EntryKind::Symlink,
+        _ => EntryKind::File,
+    }
+}
+
+fn collect_scratch_paths(state: &InodeState, out: &mut Vec<PathBuf>) {
+    match state {
+        InodeState::File {
+            backing: FileBacking::DirtyScratch { scratch_path, .. },
+            ..
+        } => out.push(scratch_path.clone()),
+        InodeState::File {
+            backing: FileBacking::Chunked { dirty_chunks, .. },
+            ..
+        } => {
+            for (_, p) in dirty_chunks.values() {
+                out.push(p.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file.read_at(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
+fn write_full_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file.write_at(&buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short write_at",
+            ));
+        }
+        done += n;
+    }
+    Ok(())
+}
