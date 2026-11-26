@@ -1,0 +1,28 @@
+{
+  "cas": {
+    "blob_hits": 1551785,
+    "blob_misses": 0,
+    "local_only_objects": 226,
+    "pinned_fds": 0,
+    "shard_cache_bytes": 22008043,
+    "shard_cache_entries": 207,
+    "shard_cache_hits": 40412,
+    "shard_cache_misses": 0
+  },
+  "mounts": [
+    {
+      "active_dirty_entries": 1,
+      "base_epoch": 1,
+      "base_root": "7edec172ebb8f1a8ebfb1d018c5383068ef5c281dd709d2f852bb767a311cc64",
+      "cached_backing_ids": 0,
+      "cow_copies": 0,
+      "cow_reflinks": 2,
+      "daemon_opens": 14,
+      "instantiated_inodes": 2,
+      "mount_id": "rw_cow",
+      "mountpoint": "/tmp/merklefs-p1-bench/mnt_rw",
+      "passthrough_active": true,
+      "passthrough_opens": 0
+    }
+  ]
+}

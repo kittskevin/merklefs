@@ -1,0 +1,8 @@
+{
+  "advance_us": 181,
+  "changed_files": 10,
+  "materialize_us": 275210,
+  "mount_id": "nvme100k",
+  "new_root_shard_id": "02b07464a4029700c789067fcc3d5f0d17ec94dda592cecb3a59e5cfaf30dbff",
+  "seal_us": 335
+}

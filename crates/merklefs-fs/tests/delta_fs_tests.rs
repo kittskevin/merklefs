@@ -388,8 +388,10 @@ fn chunked_sparse_file_per_chunk_cow_cross_boundary_read_and_snapshot() {
     assert_eq!(&cross[4..], &[0u8; 8]);
 
     // Write 8 bytes straddling chunk 2 -> chunk 3 boundary (only chunks 2 & 3 copied up!)
+    let _wr_open = mnt.open_handle(ino, true, false).unwrap();
     let boundary = (cs as u64) * 3 - 4;
     mnt.write(ino, boundary, b"ABCDEFGH").unwrap();
+    mnt.release_handle(ino);
     assert_eq!(mnt.read(ino, boundary, 8).unwrap(), b"ABCDEFGH");
 
     // Snapshot & remount verify exact bytes and untouched holes

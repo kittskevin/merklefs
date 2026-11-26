@@ -1,0 +1,8 @@
+{
+  "advance_us": 18,
+  "changed_files": 1,
+  "materialize_us": 1777,
+  "mount_id": "chunked64",
+  "new_root_shard_id": "c3943cb2f1d3e2783f2e139c21c17f21f7d165726577908516feb75ef7de06ed",
+  "seal_us": 274
+}

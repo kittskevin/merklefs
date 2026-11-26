@@ -1,0 +1,26 @@
+{
+  "workload": "w3_smallfile",
+  "files": 10000,
+  "file_size_bytes": 2048,
+  "subdirs": 100,
+  "threads": 8,
+  "rounds": 3,
+  "total_ops": 30000,
+  "total_bytes": 61440000,
+  "elapsed_sec": 0.292298,
+  "ops_per_sec": 102634.91,
+  "bw_mib_s": 200.46,
+  "lat_us": {
+    "mean": 76.93,
+    "p50": 71.50,
+    "p95": 116.30,
+    "p99": 172.70,
+    "p999": 425.90
+  },
+  "cpu_ms": {
+    "user": 60.454,
+    "sys": 941.850,
+    "total": 1002.304
+  },
+  "cpu_ms_per_gib": 17516.532
+}

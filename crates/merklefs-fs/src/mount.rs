@@ -466,7 +466,16 @@ impl MountInstance {
             if truncate {
                 self.truncate_file_internal(ino, 0)?;
             } else {
-                self.ensure_writable_file(ino)?;
+                let is_chunked = matches!(
+                    self.inner.read().inodes.get(&ino).map(|r| &r.state),
+                    Some(InodeState::File {
+                        backing: FileBacking::Chunked { .. },
+                        ..
+                    })
+                );
+                if !is_chunked {
+                    self.ensure_writable_file(ino)?;
+                }
             }
         }
 
