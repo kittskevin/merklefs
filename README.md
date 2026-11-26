@@ -7,6 +7,7 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver C
 - [Architecture & Design Doc](docs/design.md)
 - [Phase 0: Linux FUSE Fast Paths Benchmark Plan](docs/benchmark-plan.md)
 - [Phase 0: Results & Architectural Assessment](docs/phase0-results.md)
+- [Phase 1: Userspace Core Design Spec](docs/phase1-design.md)
 
 ## Repository Layout
 
