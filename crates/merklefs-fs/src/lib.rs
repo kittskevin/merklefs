@@ -11,5 +11,5 @@ pub use error::FsError;
 pub use ingest::{ingest_dir, IngestReport};
 pub use mount::{
     DirEntryView, DirHandle, MountConfig, MountInstance, MountStats, OpenFileBacking,
-    SnapshotResult, SwapResult,
+    OverlayChild, OverlayDir, SearchOverlaySnapshot, SnapshotResult, SwapResult,
 };

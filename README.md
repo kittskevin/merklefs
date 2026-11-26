@@ -17,15 +17,18 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver C
 - [Phase 1: Userspace Core Design Spec](docs/phase1-design.md)
 - [Phase 1: Live Benchmark Results](docs/phase1-results.md)
 - [Track 1: Transport-Agnostic CAS RPC & Async Faulting Design](docs/track1-cas-rpc-design.md)
+- [Track 2: Content-Addressed Trigram Search (`merklefs grep` & `merklefs candidates`)](docs/track2-trigram-index-design.md)
 
 ## Repository Layout
 
 - `crates/merklefs-format/` — Frozen canonical binary `DirShard`, content-defined multi-level Prolly tree, `ExtentShard`, streaming BLAKE3, strict zero-copy validator
-- `crates/merklefs-cas/` — Shared local NVMe CAS (`RENAME_NOREPLACE` + dir `fsync`), 16-way sharded LRU shard cache, detached single-flight `ObjectFetcher` returning pinned `CasFd`, GC pinning, `Prehydrator`
+- `crates/merklefs-cas/` — Shared local NVMe CAS (`RENAME_NOREPLACE` + dir `fsync`), 16-way sharded LRU shard cache, detached single-flight `ObjectFetcher` returning pinned `CasFd`, GC pinning, `Prehydrator`, trusted sidecar trigram index store
+- `crates/merklefs-cas-rpc/` — `MKR1` binary framed streaming CAS RPC over Unix/TCP/`AF_VSOCK` (`OP_GET_META`, `OP_GET_BLOB`, `OP_GET_INDEX`, `OP_HAS_OBJECTS`, closure-checked `OP_PUT_*`, principal-scoped `OP_PIN_ROOT`)
 - `crates/merklefs-delta/` — Per-mount CoW Delta Map, scratch manager (`FICLONE`), immutable `FrozenLayer`, and atomic `RebasePlan`
-- `crates/merklefs-fs/` — Portable multi-mount VFS engine, 3-phase `SNAPSHOT`/`ADVANCE_BASE` materializer, `SWAP_SUBTREE`, local-dir ingester, differential test suite
-- `crates/merklefs-fuse/` — Thin `libfuse 3.18+` low-level bindings (`FUSE-over-io_uring` + kernel-compliant `FuseIoMode` state machine + refcounted LRU `FUSE_PASSTHROUGH` cache)
-- `crates/merklefs-cli/` — `merklefsd` multi-mount daemon (`SO_PEERCRED` + `SCM_RIGHTS`) and `merklefs` control CLI
+- `crates/merklefs-fs/` — Portable multi-mount VFS engine, 3-phase `SNAPSHOT`/`ADVANCE_BASE` materializer, `SWAP_SUBTREE`, lock-free `OverlayTree` search snapshots, local-dir ingester, differential test suite
+- `crates/merklefs-index/` — Content-addressed `MKTG` v1 trigram index builder/validator, sound `regex-syntax` query planner + multiline verifier, Merkle-diff post-`SNAPSHOT` reuse, and Delta-Map-aware `SearchEngine`
+- `crates/merklefs-fuse/` — Thin `libfuse 3.18+` low-level bindings (`FUSE-over-io_uring`, `ClassicAsync` off-ring `AsyncFaultPool`, kernel-compliant `FuseIoMode`, refcounted LRU `FUSE_PASSTHROUGH`, atomic per-inode `--rw` `attr_timeout`)
+- `crates/merklefs-cli/` — `merklefsd` multi-mount daemon (`SO_PEERCRED` + `SCM_RIGHTS`), `merklefs-casd` CAS server, and `merklefs` control CLI (`ingest-dir`, `index`, `candidates`, `grep`, `mount`, `snapshot`, `clone`, `swap-subtree`)
 - `bench/` — Phase 0 (`run_all.sh`) & Phase 1 (`run_phase1_bench.sh`) harnesses, `fio` jobs, C11 `w3_smallfile`, parser, and chart generator
 - `usrbio-proto/`, `daemon/`, `client/` — Phase 0 Mini-USRBIO Rust prototype (lock-free SPSC `Ior` + `memfd` `Iov` + `io_uring`)
 - `results/` — Reproducible Phase 0 & Phase 1 CSVs, `perf` profiles, and PNG charts

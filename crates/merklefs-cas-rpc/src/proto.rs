@@ -16,6 +16,7 @@ pub const MAX_PREAUTH_FRAME: usize = 4 * 1024;
 pub const MAX_FRAME_PAYLOAD: usize = 4 * 1024 * 1024 + 64;
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_HAS_BATCH: usize = 4_096;
 
 // Request & upload stream opcodes
@@ -28,6 +29,7 @@ pub const OP_PUT_BLOB: u16 = 0x0006;
 pub const OP_PUT_CHUNK: u16 = 0x0007;
 pub const OP_PIN_ROOT: u16 = 0x0008;
 pub const OP_GET_ROOT: u16 = 0x0009;
+pub const OP_GET_INDEX: u16 = 0x000A;
 
 // Response opcodes
 pub const OP_RESP_OK: u16 = 0x8001;
@@ -36,6 +38,7 @@ pub const OP_RESP_BLOB_HEAD: u16 = 0x8003;
 pub const OP_RESP_CHUNK: u16 = 0x8004;
 
 pub const SERVER_CAP_WRITABLE: u32 = 1 << 0;
+pub const SERVER_CAP_TRIGRAM_INDEX: u32 = 1 << 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]

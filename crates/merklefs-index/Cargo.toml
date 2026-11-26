@@ -1,0 +1,22 @@
+[package]
+name = "merklefs-index"
+version = "0.1.0"
+edition = "2021"
+description = "Content-addressed trigram search index (MKTG v1), sound regex planner, and Delta-Map-aware grep engine for merklefs"
+
+[dependencies]
+base64 = "0.22"
+crc32c = "0.6"
+merklefs-cas = { path = "../merklefs-cas" }
+merklefs-delta = { path = "../merklefs-delta" }
+merklefs-format = { path = "../merklefs-format" }
+merklefs-fs = { path = "../merklefs-fs" }
+parking_lot = "0.12"
+regex = "1"
+regex-syntax = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+merklefs-cas-rpc = { path = "../merklefs-cas-rpc" }
+tempfile = "3"

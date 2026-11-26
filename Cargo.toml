@@ -8,6 +8,7 @@ members = [
     "crates/merklefs-cas-rpc",
     "crates/merklefs-delta",
     "crates/merklefs-fs",
+    "crates/merklefs-index",
     "crates/merklefs-fuse",
     "crates/merklefs-cli",
 ]

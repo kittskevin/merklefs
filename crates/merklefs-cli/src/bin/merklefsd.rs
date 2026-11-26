@@ -15,10 +15,15 @@ use merklefs_cas::{CasConfig, CasStore, NoopFetcher, ObjectFetcher, Prehydrator}
 use merklefs_cas_rpc::{CasRpcClient, ClientConfig, RpcEndpoint};
 use merklefs_cli::rpc::{
     recv_request, send_response, verify_peer_cred, RpcRequest, RpcResponse, DEFAULT_SOCK_PATH,
+    MAX_RPC_RESPONSE_PAYLOAD,
 };
 use merklefs_format::Hash256;
 use merklefs_fs::{ingest_dir, MountConfig, MountInstance};
 use merklefs_fuse::{mount_merklefs, FuseMountHandle, FuseMountOptions, FuseTransportMode};
+use merklefs_index::{
+    build_trigram_index, SearchEngine, SearchOptions, TrigramIndexCache,
+    DEFAULT_MAX_INDEXED_FILE_BYTES,
+};
 use parking_lot::Mutex;
 use serde_json::json;
 
@@ -31,6 +36,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 struct DaemonState {
     cas: Arc<CasStore>,
     remote: Option<Arc<CasRpcClient>>,
+    index_cache: Arc<TrigramIndexCache>,
     default_transport: FuseTransportMode,
     prehydrator: Prehydrator,
     scratch_root: PathBuf,
@@ -113,22 +119,50 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
     };
 
     let resp = match req {
-        RpcRequest::IngestDir => {
+        RpcRequest::IngestDir { build_index } => {
             if let Some(dir_fd) = fds.first() {
                 let proc_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
                 match ingest_dir(&state.cas, &proc_path) {
-                    Ok(rep) => RpcResponse::Ok {
-                        data: json!({
-                            "root_shard_id": rep.root_shard_id.to_hex(),
-                            "dirs": rep.dirs,
-                            "files_inline": rep.files_inline,
-                            "files_blob": rep.files_blob,
-                            "files_chunked": rep.files_chunked,
-                            "symlinks": rep.symlinks,
-                            "skipped_special": rep.skipped_special,
-                            "total_bytes": rep.total_bytes,
-                        }),
-                    },
+                    Ok(rep) => {
+                        let index_stats = if build_index {
+                            match build_trigram_index(
+                                &state.cas,
+                                rep.root_shard_id,
+                                DEFAULT_MAX_INDEXED_FILE_BYTES,
+                            ) {
+                                Ok((validated, stats)) => {
+                                    state
+                                        .index_cache
+                                        .insert_verified(rep.root_shard_id, Arc::new(validated));
+                                    Some(stats)
+                                }
+                                Err(e) => {
+                                    let _ = send_response(
+                                        &mut stream,
+                                        &RpcResponse::Err {
+                                            message: format!("index build failed: {e}"),
+                                        },
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        RpcResponse::Ok {
+                            data: json!({
+                                "root_shard_id": rep.root_shard_id.to_hex(),
+                                "dirs": rep.dirs,
+                                "files_inline": rep.files_inline,
+                                "files_blob": rep.files_blob,
+                                "files_chunked": rep.files_chunked,
+                                "symlinks": rep.symlinks,
+                                "skipped_special": rep.skipped_special,
+                                "total_bytes": rep.total_bytes,
+                                "index": index_stats,
+                            }),
+                        }
+                    }
                     Err(e) => RpcResponse::Err {
                         message: e.to_string(),
                     },
@@ -137,6 +171,149 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
                 RpcResponse::Err {
                     message: "ingest_dir requires caller directory fd via SCM_RIGHTS".into(),
                 }
+            }
+        }
+        RpcRequest::IndexBuild {
+            root_shard_id,
+            mount_id,
+            max_indexed_file_bytes,
+        } => {
+            let max_bytes = max_indexed_file_bytes.unwrap_or(DEFAULT_MAX_INDEXED_FILE_BYTES);
+            let target_res: Result<(Hash256, Option<Arc<FuseMountHandle>>), String> =
+                if let Some(mid) = mount_id {
+                    let handle_opt = state.mounts.lock().get(&mid).cloned();
+                    match handle_opt {
+                        Some(h) => Ok((h.mount_instance().base_root(), Some(h))),
+                        None => Err(format!("unknown mount_id '{mid}'")),
+                    }
+                } else if let Some(hex) = root_shard_id {
+                    Hash256::from_hex(&hex)
+                        .map(|h| (h, None))
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("index_build requires root_shard_id or mount_id".into())
+                };
+            match target_res {
+                Ok((root_id, mount_opt)) => match build_trigram_index(&state.cas, root_id, max_bytes) {
+                    Ok((validated, stats)) => {
+                        state
+                            .index_cache
+                            .insert_verified(root_id, Arc::new(validated));
+                        if let Some(h) = mount_opt {
+                            h.mount_instance().note_indexed_root(root_id);
+                        }
+                        RpcResponse::Ok {
+                            data: serde_json::to_value(stats).unwrap(),
+                        }
+                    }
+                    Err(e) => RpcResponse::Err {
+                        message: e.to_string(),
+                    },
+                },
+                Err(msg) => RpcResponse::Err { message: msg },
+            }
+        }
+        RpcRequest::Candidates {
+            mount_id,
+            pattern,
+            fixed_strings,
+            ignore_case,
+            include_binary,
+            path_prefix,
+            max_candidates,
+            require_index,
+        } => {
+            let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+            match handle_opt {
+                Some(handle) => {
+                    let mut opts = SearchOptions::default();
+                    opts.fixed_strings = fixed_strings;
+                    opts.ignore_case = ignore_case;
+                    opts.include_binary = include_binary;
+                    opts.path_prefix = path_prefix.map(|s| s.into_bytes());
+                    if let Some(mc) = max_candidates {
+                        opts.max_candidates = mc;
+                    }
+                    opts.require_index = require_index;
+                    let engine = SearchEngine::new(Arc::clone(&state.index_cache));
+                    match engine.candidates(handle.mount_instance(), &pattern, &opts) {
+                        Ok(mut res) => {
+                            // Keep serialized payload safely below 16 MiB socket limit.
+                            while serde_json::to_vec(&res)
+                                .map(|v| v.len())
+                                .unwrap_or(usize::MAX)
+                                > MAX_RPC_RESPONSE_PAYLOAD
+                                && !res.candidates.is_empty()
+                            {
+                                let new_len = res.candidates.len() / 2;
+                                res.candidates.truncate(new_len);
+                                res.stats.truncated = true;
+                            }
+                            RpcResponse::Ok {
+                                data: serde_json::to_value(res).unwrap(),
+                            }
+                        }
+                        Err(e) => RpcResponse::Err {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                None => RpcResponse::Err {
+                    message: format!("unknown mount_id '{mount_id}'"),
+                },
+            }
+        }
+        RpcRequest::Grep {
+            mount_id,
+            pattern,
+            fixed_strings,
+            ignore_case,
+            include_binary,
+            path_prefix,
+            max_matches,
+            max_hydrate_bytes,
+            require_index,
+        } => {
+            let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+            match handle_opt {
+                Some(handle) => {
+                    let mut opts = SearchOptions::default();
+                    opts.fixed_strings = fixed_strings;
+                    opts.ignore_case = ignore_case;
+                    opts.include_binary = include_binary;
+                    opts.path_prefix = path_prefix.map(|s| s.into_bytes());
+                    if let Some(mm) = max_matches {
+                        opts.max_matches = mm;
+                    }
+                    if let Some(mb) = max_hydrate_bytes {
+                        opts.max_hydrate_bytes = mb;
+                    }
+                    opts.require_index = require_index;
+                    let engine = SearchEngine::new(Arc::clone(&state.index_cache));
+                    match engine.grep(handle.mount_instance(), &pattern, &opts) {
+                        Ok(mut res) => {
+                            while serde_json::to_vec(&res)
+                                .map(|v| v.len())
+                                .unwrap_or(usize::MAX)
+                                > MAX_RPC_RESPONSE_PAYLOAD
+                                && !res.matches.is_empty()
+                            {
+                                let new_len = res.matches.len() / 2;
+                                res.matches.truncate(new_len);
+                                res.stats.truncated = true;
+                            }
+                            RpcResponse::Ok {
+                                data: serde_json::to_value(res).unwrap(),
+                            }
+                        }
+                        Err(e) => RpcResponse::Err {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                None => RpcResponse::Err {
+                    message: format!("unknown mount_id '{mount_id}'"),
+                },
             }
         }
         RpcRequest::Mount {
@@ -458,6 +635,7 @@ fn main() {
     let state = Arc::new(DaemonState {
         cas,
         remote: remote_client,
+        index_cache: TrigramIndexCache::new(),
         default_transport,
         prehydrator,
         scratch_root: scratch_dir,

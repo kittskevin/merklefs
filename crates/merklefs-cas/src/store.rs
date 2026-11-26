@@ -69,6 +69,13 @@ impl ObjectKind {
 pub trait ObjectFetcher: Send + Sync {
     fn fetch_metadata(&self, kind: MetaKind, id: Hash256) -> Result<Vec<u8>, CasError>;
     fn fetch_payload(&self, id: Hash256, staging: &mut StagingWriter) -> Result<(), CasError>;
+
+    /// Optional read-only fetch of a pre-built `MKTG` v1 sidecar trigram index for `target_shard_id`.
+    /// Callers MUST validate both the `MKTG` binary structure and `DocTable` completeness against
+    /// the Merkle `DirShard` tree before trusting or persisting the returned bytes.
+    fn fetch_trigram_index(&self, target_shard_id: Hash256) -> Result<Vec<u8>, CasError> {
+        Err(CasError::NotFound(target_shard_id))
+    }
 }
 
 /// Default local-only fetcher that returns `CasError::NotFound` on any miss.
@@ -423,6 +430,8 @@ impl CasStore {
             cfg.root.join("shards"),
             cfg.root.join("extents"),
             cfg.root.join("blobs"),
+            cfg.root.join("indexes").join("blobs"),
+            cfg.root.join("indexes").join("by-root").join("v1"),
             roots_dir.clone(),
             tmp_dir.clone(),
         ] {
@@ -1112,7 +1121,195 @@ impl CasStore {
             let base = self.cfg.root.join(kind.subdir());
             sweep_subdir(&base, kind, &reachable, &mut report)?;
         }
+        self.sweep_trigram_indexes(&reachable, &mut report)?;
         Ok(report)
+    }
+
+    fn index_blob_path(&self, index_id: Hash256) -> PathBuf {
+        let hex = index_id.to_hex();
+        self.cfg
+            .root
+            .join("indexes")
+            .join("blobs")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.tgidx"))
+    }
+
+    fn index_ptr_path(&self, target_shard_id: Hash256) -> PathBuf {
+        let hex = target_shard_id.to_hex();
+        self.cfg
+            .root
+            .join("indexes")
+            .join("by-root")
+            .join("v1")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.ptr"))
+    }
+
+    /// Publish a validated `MKTG` v1 trigram index locally as a content-addressed blob
+    /// (`Domain::TrigramIndex`) and atomically link `indexes/by-root/v1/<target_shard_id>.ptr`.
+    pub fn put_trigram_index_local(
+        &self,
+        target_shard_id: Hash256,
+        bytes: &[u8],
+    ) -> Result<Hash256, CasError> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut writer = StagingWriter::create(&self.tmp_dir, seq, Domain::TrigramIndex)?;
+        writer.write_all(bytes)?;
+        let (tmp_path, index_id, _len) = writer.finish(self.cfg.durable_fsync)?;
+
+        let blob_path = self.index_blob_path(index_id);
+        self.ensure_fanout_dirs(&blob_path)?;
+        match rename_noreplace(&tmp_path, &blob_path) {
+            Ok(()) => {
+                if self.cfg.durable_fsync {
+                    fsync_dir(blob_path.parent().unwrap())?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if verify_file_digest(&blob_path, Domain::TrigramIndex, index_id).unwrap_or(false) {
+                    let _ = fs::remove_file(&tmp_path);
+                } else {
+                    let _ = fs::remove_file(&blob_path);
+                    rename_noreplace(&tmp_path, &blob_path)?;
+                    if self.cfg.durable_fsync {
+                        fsync_dir(blob_path.parent().unwrap())?;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CasError::Io(e));
+            }
+        }
+
+        let _guard = self.root_lock.lock();
+        let ptr_path = self.index_ptr_path(target_shard_id);
+        self.ensure_fanout_dirs(&ptr_path)?;
+        let seq2 = self.seq.fetch_add(1, Ordering::Relaxed);
+        let ptr_tmp = self.tmp_dir.join(format!("idxptr-{seq2}.tmp"));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ptr_tmp)?;
+            writeln!(f, "{}", index_id.to_hex())?;
+            if self.cfg.durable_fsync {
+                f.sync_data()?;
+            }
+        }
+        fs::rename(&ptr_tmp, &ptr_path)?;
+        if self.cfg.durable_fsync {
+            fsync_dir(ptr_path.parent().unwrap())?;
+        }
+        Ok(index_id)
+    }
+
+    /// Local-only trusted trigram index read (verifies content-addressed `Domain::TrigramIndex` digest).
+    pub fn try_get_local_trigram_index(&self, target_shard_id: Hash256) -> Option<Vec<u8>> {
+        let ptr_path = self.index_ptr_path(target_shard_id);
+        let index_id = read_root_nofollow(&ptr_path).ok()??;
+        let blob_path = self.index_blob_path(index_id);
+        let bytes = fs::read(&blob_path).ok()?;
+        if merklefs_format::hash_trigram_index(&bytes) != index_id {
+            return None;
+        }
+        Some(bytes)
+    }
+
+    /// Open a local trusted trigram index file for streaming (`OP_GET_INDEX` on `merklefs-casd`).
+    pub fn open_local_trigram_index_file(
+        &self,
+        target_shard_id: Hash256,
+    ) -> Option<(File, Hash256, u64)> {
+        let ptr_path = self.index_ptr_path(target_shard_id);
+        let index_id = read_root_nofollow(&ptr_path).ok()??;
+        let blob_path = self.index_blob_path(index_id);
+        let file = File::open(&blob_path).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some((file, index_id, len))
+    }
+
+    /// Fetch raw trigram index bytes from the configured remote `ObjectFetcher`.
+    /// Does NOT persist locally until the caller verifies `MKTG` format + `DocTable` completeness!
+    pub fn fetch_remote_trigram_index(&self, target_shard_id: Hash256) -> Result<Vec<u8>, CasError> {
+        self.fetcher.fetch_trigram_index(target_shard_id)
+    }
+
+    fn sweep_trigram_indexes(
+        &self,
+        reachable: &HashSet<(ObjectKind, Hash256)>,
+        report: &mut GcReport,
+    ) -> io::Result<()> {
+        let mut live_index_blobs: HashSet<Hash256> = HashSet::new();
+        let ptr_root = self.cfg.root.join("indexes").join("by-root").join("v1");
+        if let Ok(l1) = fs::read_dir(&ptr_root) {
+            for d1 in l1.flatten() {
+                let Ok(l2) = fs::read_dir(d1.path()) else {
+                    continue;
+                };
+                for d2 in l2.flatten() {
+                    let Ok(files) = fs::read_dir(d2.path()) else {
+                        continue;
+                    };
+                    for ent in files.flatten() {
+                        let p = ent.path();
+                        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let Ok(target_root) = Hash256::from_hex(stem) else {
+                            continue;
+                        };
+                        if reachable.contains(&(ObjectKind::DirShard, target_root)) {
+                            if let Ok(Some(idx_id)) = read_root_nofollow(&p) {
+                                live_index_blobs.insert(idx_id);
+                            }
+                        } else {
+                            let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                            if fs::remove_file(&p).is_ok() {
+                                report.evicted_objects += 1;
+                                report.reclaimed_bytes += sz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let blob_root = self.cfg.root.join("indexes").join("blobs");
+        if let Ok(l1) = fs::read_dir(&blob_root) {
+            for d1 in l1.flatten() {
+                let Ok(l2) = fs::read_dir(d1.path()) else {
+                    continue;
+                };
+                for d2 in l2.flatten() {
+                    let Ok(files) = fs::read_dir(d2.path()) else {
+                        continue;
+                    };
+                    for ent in files.flatten() {
+                        let p = ent.path();
+                        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let Ok(idx_id) = Hash256::from_hex(stem) else {
+                            continue;
+                        };
+                        if live_index_blobs.contains(&idx_id) {
+                            report.kept_objects += 1;
+                        } else {
+                            let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                            if fs::remove_file(&p).is_ok() {
+                                report.evicted_objects += 1;
+                                report.reclaimed_bytes += sz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Iterative depth-bounded GC mark traversal (immune to stack overflow on deep guest trees).

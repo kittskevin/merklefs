@@ -6,6 +6,7 @@ use std::fmt;
 pub const CTX_DIR_SHARD_V1: &str = "merklefs.dir_shard.v1";
 pub const CTX_EXTENT_SHARD_V1: &str = "merklefs.extent_shard.v1";
 pub const CTX_BLOB_V1: &str = "merklefs.blob.v1";
+pub const CTX_TRIGRAM_INDEX_V1: &str = "merklefs.trigram_index.v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
@@ -75,6 +76,7 @@ pub enum Domain {
     DirShard,
     ExtentShard,
     Blob,
+    TrigramIndex,
 }
 
 impl Domain {
@@ -84,6 +86,7 @@ impl Domain {
             Domain::DirShard => CTX_DIR_SHARD_V1,
             Domain::ExtentShard => CTX_EXTENT_SHARD_V1,
             Domain::Blob => CTX_BLOB_V1,
+            Domain::TrigramIndex => CTX_TRIGRAM_INDEX_V1,
         }
     }
 }
@@ -128,6 +131,13 @@ pub fn hash_extent_shard(bytes: &[u8]) -> Hash256 {
 #[inline]
 pub fn hash_blob(bytes: &[u8]) -> Hash256 {
     let mut h = DomainHasher::new(Domain::Blob);
+    h.update(bytes);
+    h.finalize()
+}
+
+#[inline]
+pub fn hash_trigram_index(bytes: &[u8]) -> Hash256 {
+    let mut h = DomainHasher::new(Domain::TrigramIndex);
     h.update(bytes);
     h.finalize()
 }

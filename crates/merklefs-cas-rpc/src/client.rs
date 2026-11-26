@@ -8,7 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +51,8 @@ pub struct CasRpcClient {
     cfg: ClientConfig,
     idle: Mutex<VecDeque<RpcStream>>,
     next_req_id: AtomicU64,
+    /// Negotiated server capabilities from `OP_HELLO` (`u32::MAX` = not yet handshaked).
+    server_caps: AtomicU32,
 }
 
 impl CasRpcClient {
@@ -59,6 +61,7 @@ impl CasRpcClient {
             cfg,
             idle: Mutex::new(VecDeque::new()),
             next_req_id: AtomicU64::new(1),
+            server_caps: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -105,6 +108,12 @@ impl CasRpcClient {
         }
         if rhdr.op != OP_RESP_OK || (rhdr.flags & FLAG_EOF) == 0 {
             return Err(RpcError::Protocol("unexpected OP_HELLO reply"));
+        }
+        if rpayload.len() == 4 {
+            let caps = u32::from_le_bytes(rpayload[0..4].try_into().unwrap());
+            self.server_caps.store(caps, Ordering::Release);
+        } else {
+            self.server_caps.store(0, Ordering::Release);
         }
         Ok(s)
     }
@@ -531,6 +540,82 @@ impl ObjectFetcher for CasRpcClient {
             Err(e) => {
                 s.shutdown_both();
                 Err(e.into_cas_error(Some(id)))
+            }
+        }
+    }
+
+    fn fetch_trigram_index(&self, target_shard_id: Hash256) -> Result<Vec<u8>, CasError> {
+        let mut s = self
+            .checkout()
+            .map_err(|e| e.into_cas_error(Some(target_shard_id)))?;
+        let caps = self.server_caps.load(Ordering::Acquire);
+        if caps != u32::MAX && (caps & SERVER_CAP_TRIGRAM_INDEX) == 0 {
+            self.return_clean(s);
+            return Err(CasError::NotFound(target_shard_id));
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let res = (|| -> Result<Vec<u8>, RpcError> {
+            write_frame(
+                &mut s,
+                OP_GET_INDEX,
+                FLAG_EOF,
+                req_id,
+                target_shard_id.as_bytes(),
+            )?;
+            s.flush()?;
+            let (hhdr, hpayload) = read_frame(&mut s, MAX_FRAME_PAYLOAD)?;
+            if hhdr.req_id != req_id {
+                return Err(RpcError::Protocol("GET_INDEX head req_id mismatch"));
+            }
+            if hhdr.op == OP_RESP_ERR {
+                let (code, message) = decode_err_payload(&hpayload)?;
+                return Err(RpcError::Remote { code, message });
+            }
+            if hhdr.op != OP_RESP_BLOB_HEAD || hpayload.len() != 8 {
+                return Err(RpcError::Protocol("expected OP_RESP_BLOB_HEAD for GET_INDEX"));
+            }
+            let total_len = u64::from_le_bytes(hpayload[0..8].try_into().unwrap());
+            if total_len > MAX_INDEX_BYTES {
+                return Err(RpcError::Protocol("remote index exceeds MAX_INDEX_BYTES"));
+            }
+            let mut eof = (hhdr.flags & FLAG_EOF) != 0;
+            if total_len == 0 {
+                if !eof {
+                    return Err(RpcError::Protocol("zero-byte index head missing FLAG_EOF"));
+                }
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::with_capacity(total_len as usize);
+            while !eof {
+                let (chdr, cdata) = read_frame(&mut s, STREAM_CHUNK_BYTES)?;
+                if chdr.op != OP_RESP_CHUNK || chdr.req_id != req_id {
+                    return Err(RpcError::Protocol("expected OP_RESP_CHUNK for GET_INDEX"));
+                }
+                if (out.len() as u64).saturating_add(cdata.len() as u64) > total_len {
+                    return Err(RpcError::Protocol("remote index stream exceeded total_len"));
+                }
+                out.extend_from_slice(&cdata);
+                eof = (chdr.flags & FLAG_EOF) != 0;
+            }
+            if out.len() as u64 != total_len {
+                return Err(RpcError::Protocol("remote index stream truncated"));
+            }
+            Ok(out)
+        })();
+
+        match res {
+            Ok(bytes) => {
+                self.return_clean(s);
+                Ok(bytes)
+            }
+            Err(RpcError::Remote { code, message }) => {
+                self.return_clean(s);
+                Err(RpcError::Remote { code, message }.into_cas_error(Some(target_shard_id)))
+            }
+            Err(e) => {
+                s.shutdown_both();
+                Err(e.into_cas_error(Some(target_shard_id)))
             }
         }
     }

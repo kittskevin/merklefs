@@ -8,12 +8,50 @@ use serde::{Deserialize, Serialize};
 use usrbio_proto::shm::{recv_with_fds, send_with_fds};
 
 pub const DEFAULT_SOCK_PATH: &str = "/run/merklefs.sock";
+pub const MAX_RPC_RESPONSE_PAYLOAD: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RpcRequest {
     /// Source directory fd passed out-of-band via `SCM_RIGHTS` (opened under caller's UID).
-    IngestDir,
+    IngestDir {
+        #[serde(default)]
+        build_index: bool,
+    },
+    IndexBuild {
+        root_shard_id: Option<String>,
+        mount_id: Option<String>,
+        max_indexed_file_bytes: Option<u32>,
+    },
+    Candidates {
+        mount_id: String,
+        pattern: String,
+        #[serde(default)]
+        fixed_strings: bool,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        include_binary: bool,
+        path_prefix: Option<String>,
+        max_candidates: Option<usize>,
+        #[serde(default)]
+        require_index: bool,
+    },
+    Grep {
+        mount_id: String,
+        pattern: String,
+        #[serde(default)]
+        fixed_strings: bool,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        include_binary: bool,
+        path_prefix: Option<String>,
+        max_matches: Option<usize>,
+        max_hydrate_bytes: Option<u64>,
+        #[serde(default)]
+        require_index: bool,
+    },
     Mount {
         root_shard_id: String,
         mountpoint: String,

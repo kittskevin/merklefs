@@ -21,7 +21,10 @@ pub use extent::{
     ExtentShardBuilder, ValidatedExtent, DEFAULT_CHUNK_SIZE, EXTENT_HEADER_LEN,
     EXTENT_SHARD_MAGIC, MAX_CHUNK_SIZE, MAX_EXTENT_SHARD_BYTES, MIN_CHUNK_SIZE,
 };
-pub use hash::{hash_blob, hash_dir_shard, hash_extent_shard, Domain, DomainHasher, Hash256};
+pub use hash::{
+    hash_blob, hash_dir_shard, hash_extent_shard, hash_trigram_index, Domain, DomainHasher,
+    Hash256,
+};
 pub use prolly::{
     build_prolly_dir, lookup_prolly_dir, update_prolly_dir, ProllyCursor, ShardLoader, ShardSink,
     MAX_LEAF_ENTRIES, MIN_LEAF_ENTRIES,

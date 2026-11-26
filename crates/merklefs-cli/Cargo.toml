@@ -21,8 +21,10 @@ merklefs-cas = { path = "../merklefs-cas" }
 merklefs-cas-rpc = { path = "../merklefs-cas-rpc" }
 merklefs-delta = { path = "../merklefs-delta" }
 merklefs-fs = { path = "../merklefs-fs" }
+merklefs-index = { path = "../merklefs-index" }
 merklefs-fuse = { path = "../merklefs-fuse" }
 usrbio-proto = { path = "../../usrbio-proto" }
+base64 = "0.22"
 libc = "0.2"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }

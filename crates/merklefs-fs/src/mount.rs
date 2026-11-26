@@ -93,6 +93,44 @@ pub struct SwapResult {
     pub new_subtree_ino: InodeId,
 }
 
+/// Lock-free, root-reachable snapshot of a mount's CoW Delta Map for `merklefs-index`.
+/// Captured in a single brief read lock (`MountInstance::search_overlay`) with zero CAS I/O.
+#[derive(Debug, Clone)]
+pub struct SearchOverlaySnapshot {
+    pub base_root: Hash256,
+    pub last_indexed_root: Option<Hash256>,
+    pub base_epoch: u64,
+    pub dirty_gen: u64,
+    pub root_overlay: OverlayDir,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OverlayDir {
+    /// If true, base `DirShard` entries at this directory are completely masked.
+    pub opaque_base: bool,
+    /// Merged child overrides following exact `MountInstance` precedence
+    /// (`active` > `active.opaque` > `frozen` > `frozen.opaque` > live `dentries`).
+    pub children: BTreeMap<Vec<u8>, OverlayChild>,
+}
+
+#[derive(Debug, Clone)]
+pub enum OverlayChild {
+    /// Whiteout or symlink: masks any base file OR entire base subtree at this component.
+    Hidden,
+    /// Live regular file edited in-place (`dirty_inodes`), created, overwritten, or renamed here.
+    LiveFile { ino: InodeId, size: u64 },
+    /// Normal base directory with overlaid/dirty descendants inside it.
+    PassthroughDir(OverlayDir),
+    /// Newly created / recreated opaque directory (blocks all base descendants).
+    OpaqueDir(OverlayDir),
+    /// Mounted/renamed/swapped subtree (`SubtreeBind`): masks old base at this component,
+    /// queries LIVE `shard_id` at this prefix, and applies `sub_overlay` to nested deltas.
+    SubtreeRoot {
+        shard_id: Hash256,
+        sub_overlay: OverlayDir,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MountStats {
     pub base_epoch: u64,
@@ -105,7 +143,9 @@ pub struct MountStats {
 
 struct MountInner {
     base_root: Hash256,
+    last_indexed_root: Option<Hash256>,
     base_epoch: u64,
+    dirty_gen: u64,
     next_frozen_gen: u64,
     active: DeltaLayer,
     frozen: Option<Arc<FrozenLayer>>,
@@ -203,6 +243,7 @@ impl MountInner {
     }
 
     fn bump_dir_mtime(&mut self, dir_ino: InodeId) {
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
         let now = InodeAttrs::now_ns();
         if let Some(rec) = self.inodes.get_mut(&dir_ino) {
             rec.state.attrs_mut().mtime_ns = now;
@@ -251,7 +292,9 @@ impl MountInstance {
 
         let inner = MountInner {
             base_root: cfg.root_shard_id,
+            last_indexed_root: Some(cfg.root_shard_id),
             base_epoch: 1,
+            dirty_gen: 1,
             next_frozen_gen: 1,
             active: DeltaLayer::default(),
             frozen: None,
@@ -2040,6 +2083,351 @@ impl MountInstance {
             leaf_name: leaf_name.to_vec(),
             new_subtree_ino: new_ino,
         })
+    }
+
+    /// Record a `root_shard_id` that is known to have a validated trigram index so subsequent
+    /// `SNAPSHOT` / `ADVANCE_BASE` operations can reuse it via metadata-only Merkle diff.
+    pub fn note_indexed_root(&self, root: Hash256) {
+        let mut g = self.inner.write();
+        g.last_indexed_root = Some(root);
+    }
+
+    /// Capture a lock-free, root-reachable `SearchOverlaySnapshot` under one brief read lock
+    /// with zero CAS I/O. Caller must never hold the mount lock across search/hydration.
+    pub fn search_overlay(&self) -> SearchOverlaySnapshot {
+        let g = self.inner.read();
+        let mut interesting_dirs: HashSet<InodeId> = HashSet::new();
+        interesting_dirs.insert(ROOT_INO);
+        let mut dirty_files: HashSet<InodeId> = HashSet::new();
+
+        let mark_reachable =
+            |start_ino: InodeId, interesting_dirs: &mut HashSet<InodeId>| -> bool {
+                let mut chain = Vec::new();
+                let mut cur = start_ino;
+                let mut hops = 0usize;
+                while cur != ROOT_INO {
+                    if hops > MAX_NAMESPACE_DEPTH * 2 {
+                        return false;
+                    }
+                    let Some(rec) = g.inodes.get(&cur) else {
+                        return false;
+                    };
+                    if rec.unlinked {
+                        return false;
+                    }
+                    let Some((parent, name)) = g.parent_of.get(&cur) else {
+                        return false;
+                    };
+                    let resolved = match g.resolve_overlay_entry(*parent, name) {
+                        OverlayLookup::Found(ino) => Some(ino),
+                        OverlayLookup::Whiteout | OverlayLookup::OpaqueStop => None,
+                        OverlayLookup::Fallthrough => {
+                            g.dentries.get(&(*parent, name.clone())).copied()
+                        }
+                    };
+                    if resolved != Some(cur) {
+                        return false;
+                    }
+                    chain.push(*parent);
+                    cur = *parent;
+                    hops += 1;
+                }
+                for dir in chain {
+                    interesting_dirs.insert(dir);
+                }
+                true
+            };
+
+        for &(parent_ino, _) in g.active.entries.keys() {
+            if mark_reachable(parent_ino, &mut interesting_dirs) {
+                interesting_dirs.insert(parent_ino);
+            }
+        }
+        for &dir_ino in &g.active.opaque_dirs {
+            if mark_reachable(dir_ino, &mut interesting_dirs) {
+                interesting_dirs.insert(dir_ino);
+            }
+        }
+        for &ino in &g.active.dirty_inodes {
+            if mark_reachable(ino, &mut interesting_dirs) {
+                if let Some(rec) = g.inodes.get(&ino) {
+                    match rec.state.kind() {
+                        EntryKind::File => {
+                            dirty_files.insert(ino);
+                        }
+                        EntryKind::Dir => {
+                            interesting_dirs.insert(ino);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(ref frozen) = g.frozen {
+            for &(parent_ino, _) in frozen.entries.keys() {
+                if mark_reachable(parent_ino, &mut interesting_dirs) {
+                    interesting_dirs.insert(parent_ino);
+                }
+            }
+            for &dir_ino in &frozen.opaque_dirs {
+                if mark_reachable(dir_ino, &mut interesting_dirs) {
+                    interesting_dirs.insert(dir_ino);
+                }
+            }
+            for &ino in &frozen.dirty_inodes {
+                if mark_reachable(ino, &mut interesting_dirs) {
+                    if let Some(rec) = g.inodes.get(&ino) {
+                        match rec.state.kind() {
+                            EntryKind::File => {
+                                dirty_files.insert(ino);
+                            }
+                            EntryKind::Dir => {
+                                interesting_dirs.insert(ino);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Index interesting dentries by parent once so top-down walk is O(|dentries|).
+        let mut dentries_by_parent: HashMap<InodeId, Vec<(Vec<u8>, InodeId)>> = HashMap::new();
+        for ((p, name), &cino) in &g.dentries {
+            if interesting_dirs.contains(p)
+                && (interesting_dirs.contains(&cino) || dirty_files.contains(&cino))
+            {
+                dentries_by_parent
+                    .entry(*p)
+                    .or_default()
+                    .push((name.clone(), cino));
+            }
+        }
+
+        let root_overlay = build_overlay_dir(
+            &g,
+            ROOT_INO,
+            0,
+            &interesting_dirs,
+            &dirty_files,
+            &dentries_by_parent,
+        );
+
+        SearchOverlaySnapshot {
+            base_root: g.base_root,
+            last_indexed_root: g.last_indexed_root,
+            base_epoch: g.base_epoch,
+            dirty_gen: g.dirty_gen,
+            root_overlay,
+        }
+    }
+
+    /// Read up to `max_bytes` from a live regular file inode safely (lock-per-call via `read()`).
+    /// Returns `Ok(None)` if the inode was concurrently unlinked or is not a regular file.
+    pub fn read_file_bytes(
+        &self,
+        ino: InodeId,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, bool)>, FsError> {
+        let size = {
+            let g = self.inner.read();
+            let Some(rec) = g.inodes.get(&ino) else {
+                return Ok(None);
+            };
+            if rec.unlinked || rec.state.kind() != EntryKind::File {
+                return Ok(None);
+            }
+            rec.live_attrs().size
+        };
+        let to_read = (size as usize).min(max_bytes);
+        let truncated = (size as usize) > max_bytes;
+        let mut out = Vec::with_capacity(to_read);
+        let mut off = 0u64;
+        while out.len() < to_read {
+            let want = (to_read - out.len()).min(256 * 1024);
+            match self.read(ino, off, want) {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => {
+                    off += chunk.len() as u64;
+                    out.extend_from_slice(&chunk);
+                }
+                Err(FsError::NotFound) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some((out, truncated)))
+    }
+}
+
+fn build_overlay_dir(
+    g: &MountInner,
+    dir_ino: InodeId,
+    depth: usize,
+    interesting_dirs: &HashSet<InodeId>,
+    dirty_files: &HashSet<InodeId>,
+    dentries_by_parent: &HashMap<InodeId, Vec<(Vec<u8>, InodeId)>>,
+) -> OverlayDir {
+    if depth > MAX_NAMESPACE_DEPTH {
+        return OverlayDir::default();
+    }
+    let active_opaque = g.active.opaque_dirs.contains(&dir_ino);
+    let frozen_opaque = g
+        .frozen
+        .as_ref()
+        .is_some_and(|f| f.opaque_dirs.contains(&dir_ino));
+    let opaque_base = active_opaque || frozen_opaque;
+
+    let mut names: HashSet<Vec<u8>> = HashSet::new();
+    for (p, name) in g.active.entries.keys() {
+        if *p == dir_ino {
+            names.insert(name.clone());
+        }
+    }
+    if !active_opaque {
+        if let Some(ref frozen) = g.frozen {
+            for (p, name) in frozen.entries.keys() {
+                if *p == dir_ino {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    if !opaque_base {
+        if let Some(list) = dentries_by_parent.get(&dir_ino) {
+            for (name, _) in list {
+                names.insert(name.clone());
+            }
+        }
+    }
+
+    let mut children = BTreeMap::new();
+    for name in names {
+        let key = (dir_ino, name.clone());
+        if let Some(ent) = g.active.entries.get(&key) {
+            let child = classify_delta_entry(
+                g,
+                ent,
+                depth,
+                interesting_dirs,
+                dirty_files,
+                dentries_by_parent,
+            );
+            children.insert(name, child);
+            continue;
+        }
+        if active_opaque {
+            continue;
+        }
+        if let Some(ref frozen) = g.frozen {
+            if let Some(ent) = frozen.entries.get(&key) {
+                let child = classify_delta_entry(
+                    g,
+                    ent,
+                    depth,
+                    interesting_dirs,
+                    dirty_files,
+                    dentries_by_parent,
+                );
+                children.insert(name, child);
+                continue;
+            }
+        }
+        if frozen_opaque {
+            continue;
+        }
+        if let Some(&cino) = g.dentries.get(&key) {
+            let Some(rec) = g.inodes.get(&cino) else {
+                continue;
+            };
+            if rec.unlinked {
+                continue;
+            }
+            match rec.state.kind() {
+                EntryKind::File => {
+                    if dirty_files.contains(&cino) {
+                        children.insert(
+                            name,
+                            OverlayChild::LiveFile {
+                                ino: cino,
+                                size: rec.live_attrs().size,
+                            },
+                        );
+                    }
+                }
+                EntryKind::Dir => {
+                    if interesting_dirs.contains(&cino) {
+                        let sub = build_overlay_dir(
+                            g,
+                            cino,
+                            depth + 1,
+                            interesting_dirs,
+                            dirty_files,
+                            dentries_by_parent,
+                        );
+                        if sub.opaque_base {
+                            children.insert(name, OverlayChild::OpaqueDir(sub));
+                        } else if !sub.children.is_empty() {
+                            children.insert(name, OverlayChild::PassthroughDir(sub));
+                        }
+                    }
+                }
+                EntryKind::Symlink | EntryKind::RadixChild => {}
+            }
+        }
+    }
+
+    OverlayDir {
+        opaque_base,
+        children,
+    }
+}
+
+fn classify_delta_entry(
+    g: &MountInner,
+    ent: &DeltaEntry,
+    depth: usize,
+    interesting_dirs: &HashSet<InodeId>,
+    dirty_files: &HashSet<InodeId>,
+    dentries_by_parent: &HashMap<InodeId, Vec<(Vec<u8>, InodeId)>>,
+) -> OverlayChild {
+    let ino = match ent {
+        DeltaEntry::Whiteout => return OverlayChild::Hidden,
+        DeltaEntry::Present(ino) | DeltaEntry::SubtreeBind { ino, .. } => *ino,
+    };
+    let Some(rec) = g.inodes.get(&ino) else {
+        return OverlayChild::Hidden;
+    };
+    if rec.unlinked {
+        return OverlayChild::Hidden;
+    }
+    match &rec.state {
+        InodeState::File { .. } => OverlayChild::LiveFile {
+            ino,
+            size: rec.live_attrs().size,
+        },
+        InodeState::Symlink { .. } => OverlayChild::Hidden,
+        InodeState::Dir { base_shard, .. } => {
+            let sub = build_overlay_dir(
+                g,
+                ino,
+                depth + 1,
+                interesting_dirs,
+                dirty_files,
+                dentries_by_parent,
+            );
+            if sub.opaque_base {
+                OverlayChild::OpaqueDir(sub)
+            } else if let Some(shard_id) = *base_shard {
+                // Always read LIVE `base_shard` from `InodeState::Dir` (fresh even after advance_base!).
+                OverlayChild::SubtreeRoot {
+                    shard_id,
+                    sub_overlay: sub,
+                }
+            } else {
+                OverlayChild::OpaqueDir(sub)
+            }
+        }
     }
 }
 

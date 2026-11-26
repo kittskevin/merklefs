@@ -218,7 +218,10 @@ fn handle_conn(
         }
     };
 
-    let caps = if cfg.read_only { 0u32 } else { SERVER_CAP_WRITABLE };
+    let mut caps = SERVER_CAP_TRIGRAM_INDEX;
+    if !cfg.read_only {
+        caps |= SERVER_CAP_WRITABLE;
+    }
     write_frame(
         &mut stream,
         OP_RESP_OK,
@@ -541,6 +544,63 @@ fn handle_conn(
                     }
                     Err(e) => {
                         send_err(&mut stream, hdr.req_id, WireErrCode::Internal, &e.to_string())?;
+                    }
+                }
+            }
+            OP_GET_INDEX => {
+                if payload.len() != 32 {
+                    send_err(&mut stream, hdr.req_id, WireErrCode::InvalidData, "expected 32B")?;
+                    continue;
+                }
+                if let Some(delay) = cfg.inject_get_delay {
+                    thread::sleep(delay);
+                }
+                let target_root = Hash256(payload[0..32].try_into().unwrap());
+                match cas.open_local_trigram_index_file(target_root) {
+                    Some((mut file, _index_id, total_len)) => {
+                        if total_len > MAX_INDEX_BYTES {
+                            send_err(
+                                &mut stream,
+                                hdr.req_id,
+                                WireErrCode::TooLarge,
+                                "index exceeds MAX_INDEX_BYTES",
+                            )?;
+                            continue;
+                        }
+                        let head_flags = if total_len == 0 { FLAG_EOF } else { 0 };
+                        write_frame(
+                            &mut stream,
+                            OP_RESP_BLOB_HEAD,
+                            head_flags,
+                            hdr.req_id,
+                            &total_len.to_le_bytes(),
+                        )?;
+                        if total_len > 0 {
+                            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                            let mut sent = 0u64;
+                            while sent < total_len {
+                                let want = ((total_len - sent) as usize).min(buf.len());
+                                let n = file.read(&mut buf[..want])?;
+                                if n == 0 {
+                                    return Err(RpcError::Protocol(
+                                        "unexpected EOF reading local trigram index",
+                                    ));
+                                }
+                                sent += n as u64;
+                                let cflags = if sent == total_len { FLAG_EOF } else { 0 };
+                                write_frame(
+                                    &mut stream,
+                                    OP_RESP_CHUNK,
+                                    cflags,
+                                    hdr.req_id,
+                                    &buf[..n],
+                                )?;
+                            }
+                        }
+                        stream.flush()?;
+                    }
+                    None => {
+                        send_err(&mut stream, hdr.req_id, WireErrCode::NotFound, "index not found")?;
                     }
                 }
             }
