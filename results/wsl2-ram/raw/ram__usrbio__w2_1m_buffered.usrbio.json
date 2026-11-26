@@ -1,0 +1,25 @@
+{
+  "workload": "w2_seqread_1m",
+  "variant": "buffered",
+  "threads": 4,
+  "iodepth": 4,
+  "block_size": 1048576,
+  "direct": false,
+  "total_ops": 323828,
+  "total_bytes": 339558268928,
+  "elapsed_sec": 6.000081,
+  "iops": 53970.61,
+  "bw_mib_s": 53970.61,
+  "checksum": 0,
+  "lat_us": {
+    "p50": 275.80,
+    "p95": 436.30,
+    "p99": 530.50,
+    "p999": 640.10
+  },
+  "cpu_ms": {
+    "user": 1146.631,
+    "sys": 14615.464,
+    "total": 15762.095
+  }
+}

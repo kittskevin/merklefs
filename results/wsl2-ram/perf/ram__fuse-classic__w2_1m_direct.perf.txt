@@ -1,0 +1,24 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 13K of event 'cpu-clock'
+# Event count (approx.): 131555554240
+#
+# Overhead  Command      Shared Object             Symbol                                       
+# ........  ...........  ........................  .............................................
+#
+    79.66%  swapper      [kernel.kallsyms]         [k] pv_native_safe_halt
+     3.88%  fuse_worker  [kernel.kallsyms]         [k] __pi_memcpy
+     3.69%  swapper      [kernel.kallsyms]         [k] __pi_memcpy
+     2.08%  fuse_worker  [kernel.kallsyms]         [k] clear_page_erms
+     0.61%  fuse_worker  [kernel.kallsyms]         [k] fuse_copy_fill
+     0.61%  swapper      [kernel.kallsyms]         [k] finish_task_switch.isra.0
+     0.58%  fuse_worker  [kernel.kallsyms]         [k] _raw_spin_unlock_irqrestore
+     0.55%  fio          [kernel.kallsyms]         [k] gup_fast_fallback
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

@@ -8,7 +8,6 @@
 4. **FUSE Passthrough** *(Linux 6.9+, `FUSE_DEV_IOC_BACKING_OPEN`)* — native fast path for locally cached files (Linux equivalent of Windows ProjFS hydration)
 5. **Mini USRBIO in Rust** *(3FS pattern)* — FUSE for metadata + shared-memory lock-free ring (`Ior`) & buffer (`Iov`) bypassing the kernel on the data path
 
-**Timebox:** 2 weekends (~16–20 hours total).  
 **Target output:** Public GitHub repo with reproducible scripts, `fio` latency/IOPS/bandwidth charts, `perf` flamegraph findings, and a concise architectural write-up ("When to use which").
 
 ---
@@ -59,15 +58,15 @@ Keep workloads identical so every chart is apples-to-apples:
 
 ---
 
-## Weekend 1: Baseline + Kernel Fast Paths (~8–10 hours)
+## Stage 1: Baseline + Kernel Fast Paths
 
-### Milestone 1.1 — Harness & Native Baseline (2 hrs)
+### Milestone 1.1 — Harness & Native Baseline
 - Create repo layout:
   ```text
   fuse-fastpath-bench/
   ├── bench/          # fio job files, run_all.sh, plot.py
-  ├── daemon/         # Rust FUSE + Mini-USRBIO daemon (Weekend 2)
-  ├── client/         # Rust USRBIO client + bench driver (Weekend 2)
+  ├── daemon/         # Rust FUSE + Mini-USRBIO daemon (Stage 2)
+  ├── client/         # Rust USRBIO client + bench driver (Stage 2)
   ├── results/        # CSVs, perf summaries, generated PNG charts
   └── README.md       # Architecture write-up & trade-offs
   ```
@@ -90,7 +89,7 @@ Keep workloads identical so every chart is apples-to-apples:
 
 ---
 
-## Weekend 2: Mini USRBIO in Rust + Write-Up (~8–10 hours)
+## Stage 2: Mini USRBIO in Rust + Write-Up
 
 ### Milestone 2.1 — Minimal Rust FUSE Daemon for Metadata (2 hrs)
 - Build a clean Rust daemon (using `fuser` or `libfuse3` bindings) exposing the backing directory read-only over FUSE (`lookup`, `getattr`, `readdir`, `open`, `release`).

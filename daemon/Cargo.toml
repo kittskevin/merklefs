@@ -1,0 +1,10 @@
+[package]
+name = "usrbio-daemon"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+usrbio-proto = { path = "../usrbio-proto" }
+fuser = { version = "0.15", default-features = false }
+io-uring = "0.7"
+libc = "0.2"

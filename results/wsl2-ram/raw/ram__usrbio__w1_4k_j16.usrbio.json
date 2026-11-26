@@ -1,0 +1,25 @@
+{
+  "workload": "w1_randread_4k",
+  "variant": "j16",
+  "threads": 16,
+  "iodepth": 32,
+  "block_size": 4096,
+  "direct": true,
+  "total_ops": 1145248,
+  "total_bytes": 4690935808,
+  "elapsed_sec": 6.000074,
+  "iops": 190872.30,
+  "bw_mib_s": 745.59,
+  "checksum": 92,
+  "lat_us": {
+    "p50": 2477.70,
+    "p95": 5084.80,
+    "p99": 6514.40,
+    "p999": 8199.90
+  },
+  "cpu_ms": {
+    "user": 2541.471,
+    "sys": 22518.566,
+    "total": 25060.037
+  }
+}

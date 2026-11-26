@@ -1,0 +1,16 @@
+timestamp=2026-11-25T23:21:27-08:00
+kernel=6.18.58.1-microsoft-standard-WSL2
+uname=Linux DESKTOP-AUTAHVJ 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+cpus=16
+fio=fio-3.28
+fio_ioengine=io_uring
+io_uring_q_depth=64
+tier=ram
+modes=native,fuse-classic,fuse-uring,fuse-passthrough
+workloads=w1,w2,w3
+runtime=6
+ramp_time=2
+model name	: AMD Ryzen 7 7800X3D 8-Core Processor
+               total        used        free      shared  buff/cache   available
+Mem:           7.8Gi       589Mi       6.8Gi       4.0Mi       340Mi       7.0Gi
+Swap:          2.0Gi          0B       2.0Gi

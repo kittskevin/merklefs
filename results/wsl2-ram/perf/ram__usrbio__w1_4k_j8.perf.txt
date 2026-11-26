@@ -1,0 +1,26 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 12K of event 'cpu-clock'
+# Event count (approx.): 128323231040
+#
+# Overhead  Command         Shared Object             Symbol                                                                                                                   
+# ........  ..............  ........................  .........................................................................................................................
+#
+    54.14%  swapper         [kernel.kallsyms]         [k] pv_native_safe_halt
+    15.15%  usrbio-client   [kernel.kallsyms]         [k] __schedule
+     7.34%  swapper         [kernel.kallsyms]         [k] _raw_spin_unlock_irqrestore
+     3.47%  usrbio-client   [kernel.kallsyms]         [k] do_sched_yield
+     2.93%  usrbio-client   [kernel.kallsyms]         [k] do_syscall_64
+     2.31%  swapper         [kernel.kallsyms]         [k] finish_task_switch.isra.0
+     1.37%  usrbio-client   libc.so.6                 [.] __sched_yield
+     0.77%  usrbio-client   [kernel.kallsyms]         [k] finish_task_switch.isra.0
+     0.77%  usrbio-client   usrbio-client             [.] std::sys::backtrace::__rust_begin_short_backtrace::<usrbio_client::main::{closure#1}, usrbio_client::ThreadResult>
+     0.56%  swapper         [kernel.kallsyms]         [k] __pi_memcpy
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

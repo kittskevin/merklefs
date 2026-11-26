@@ -1,0 +1,8 @@
+[package]
+name = "usrbio-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+usrbio-proto = { path = "../usrbio-proto" }
+libc = "0.2"
