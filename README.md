@@ -18,6 +18,12 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver C
 
 ## Phase 0 Empirical Results (Linux 6.18 + `libfuse 3.18.3`)
 
+### TL;DR: What Phase 0 Proved
+- **Classic `/dev/fuse` hits a global lock wall** (~100k IOPS ceiling, up to 43× Native CPU).
+- **`FUSE_PASSTHROUGH` makes cached file reads basically native speed** (~90–100% of Native IOPS/bandwidth and CPU)—reading file data is already solved in userspace, so we do **not** need a kernel module yet.
+- **Opening thousands of tiny files (W3) is the real remaining gap:** `FUSE_PASSTHROUGH` is still **7.8× slower than Native** on 10K × 8 KiB files; **FUSE-over-`io_uring`** speeds it up **2.6×** (4.8× less CPU) to **3.8× behind Native**—and for one-shot tiny files, setting up passthrough actually costs ~6% *more* than serving 8 KiB directly over `io_uring`.
+- **`merklefs` Phase 1 rule:** Run on **FUSE-over-`io_uring`** and attach **`FUSE_PASSTHROUGH` selectively** (larger files `> 16–32 KiB` or cached per-inode `backing_id`). Only invest in Phase 2 (FUSE-BPF / kernel module) if real agent workloads are bottlenecked by that remaining 3.8× small-file open gap or multi-mount metadata RAM.
+
 **Environment:** Linux `6.18.58.1-microsoft-standard-WSL2` (`CONFIG_FUSE_IO_URING=y`, `CONFIG_FUSE_PASSTHROUGH=y`), AMD Ryzen 7 7800X3D (8C/16T), 7.8 GiB RAM, `libfuse 3.18.3` + `liburing 2.9`, `fio 3.28` (`iodepth_batch_submit=16`, `invalidate=0`), RAM-backed loop `ext4` (`-E lazy_itable_init=0`). See [`docs/phase0-results.md`](docs/phase0-results.md) for the full analysis and methodology audit.
 
 | Workload | Native | Classic `/dev/fuse` | FUSE-over-`io_uring` | `FUSE_PASSTHROUGH` | `io_uring` + Passthrough | Mini-USRBIO (Rust) |

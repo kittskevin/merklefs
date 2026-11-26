@@ -211,11 +211,16 @@ Because read-only shards and CAS blobs live **outside** any mount's Delta Map:
 
 Writing and maintaining a custom Linux kernel module carries high engineering and operational blast-radius cost (a kernel bug panics the host). Therefore, prove each layer empirically before moving down the stack:
 
-1. **Phase 0 — Empirical Baseline (`fuse-fastpath-bench`):**  
-   Benchmark Native vs. Classic `/dev/fuse` vs. Kernel FUSE-over-`io_uring` vs. `FUSE_PASSTHROUGH` vs. Mini-USRBIO on W1 (4K IOPS), W2 (1M BW), and **W3 (10K small-file open+read storm)** to quantify the exact `open()` + multi-mount RAM tax.
+1. **Phase 0 — Empirical Baseline (`fuse-fastpath-bench`) — *Completed* (see [`docs/phase0-results.md`](phase0-results.md)):**  
+   Benchmarked Native `ext4` vs. Classic `/dev/fuse` vs. FUSE-over-`io_uring` vs. `FUSE_PASSTHROUGH` vs. `io_uring + Passthrough` vs. Mini-USRBIO on Linux 6.18.58.1 (`libfuse 3.18.3`).
+   - **Data path is solved in userspace:** `FUSE_PASSTHROUGH` + `io_uring` hits **93–100% of native IOPS/bandwidth** (`615k` vs. `659k` 4K IOPS, `11.4` vs. `10.4 GiB/s` direct) with **0% spinlock contention** (vs. `31.7%` CPU lost to `__pv_queued_spin_lock_slowpath` on classic `/dev/fuse`).
+   - **Small-file `open()` storm is the real remaining gap:** On W3 (10,000 × 8 KiB open+read+close), `FUSE_PASSTHROUGH` drops to `40.4k files/s` (**7.8× slower than native** `314.2k`), while `FUSE-over-io_uring` reaches `82.8k files/s` (**2.6× faster than classic, 4.8× less CPU**, but still **3.8× behind native**). For single-read 8 KiB files, per-open `BACKING_OPEN`/`CLOSE` ioctl setup costs ~6% *more* than serving the payload directly over `io_uring`.
 2. **Phase 1 — Userspace Reference Implementation (Rust, evolving `projgit`):**  
-   Implement the **exact** canonical shard format, pluggable adapters (Git + S3/object-store artifact manifests), shared NVMe CAS, in-daemon CoW Delta Map (with `FICLONE` reflinks), `SNAPSHOT` / `SWAP_SUBTREE` control API, and `FUSE_PASSTHROUGH` + FUSE-over-`io_uring`. Validates the entire architecture in safe Rust first.
-3. **Phase 2 — In-Kernel Fast Path (only if Phase 0/1 profiles show `open()` or multi-mount RAM as a real bottleneck):**  
+   Implement the **exact** canonical shard format, pluggable adapters (Git + S3/object-store artifact manifests), shared NVMe CAS, in-daemon CoW Delta Map (with `FICLONE` reflinks), and `SNAPSHOT` / `SWAP_SUBTREE` control API in safe Rust—using the **Phase 0 hybrid fast-path rule**:
+   - Run the daemon over **FUSE-over-`io_uring`** so metadata and `open()`/`release()` scale across CPUs with low CPU overhead.
+   - Attach **`FUSE_PASSTHROUGH`** selectively for larger hydrated CAS blobs (e.g., `> 16–32 KiB`) or with cached per-inode `backing_id` reuse—serving one-shot tiny files (`≤ 16 KiB`) directly over `io_uring` (or inline in shards) to avoid the per-open passthrough setup tax.
+3. **Phase 2 — In-Kernel Fast Path (gated on Phase 1 workload profiles):**  
+   Do not write kernel code unless real agent workloads (`rg`, `git status`, builds) against the Phase 1 daemon prove that the remaining **3.8× W3 small-file open gap** or cross-mount metadata RAM duplication across hundreds of sandboxes is an end-to-end bottleneck:
    - **Option 2a (Preferred if upstream/fleet supports it):** **FUSE-BPF** — keep the Phase 1 FUSE daemon, push canonical shard lookup + CAS passthrough open into a verified eBPF program in-kernel (zero kernel-panic blast radius).
    - **Option 2b (Controlled hyperscaler fleet):** Standalone minimal `merklefs` Linux kernel module implementing Sections 4–7.
 

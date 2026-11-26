@@ -7,6 +7,23 @@
 
 ---
 
+## Executive Summary (Plain English)
+
+### What We Learned
+1. **Classic `/dev/fuse` hits a traffic jam under concurrency.** Every request contends on one shared kernel queue lock. Adding threads doesn't scale throughput—it flatlines around ~100k IOPS while burning up to **43× more CPU** than native disk access just waiting on that lock.
+2. **`FUSE_PASSTHROUGH` makes reading cached files essentially native speed.** Once a file is downloaded into local storage (our CAS), the kernel reads it directly instead of bouncing bytes through our userspace daemon, reaching **~90–100% of native speed and CPU efficiency** for both random 4 KiB reads and 1 MiB sequential streams. Reading file data is already solved in userspace.
+3. **Opening thousands of tiny files is the real bottleneck left.** On 10,000 × 8 KiB open+read+close storms (like `rg`, `git status`, or an agent scanning a repo), `FUSE_PASSTHROUGH` is still **~7.8× slower than native** because every `open()` and `close()` still crosses into userspace to wire up the backing file. Turning on **FUSE-over-`io_uring`** (per-CPU rings instead of one global lock) speeds this up **2.6×** and cuts CPU **4.8×**, leaving a **3.8× gap** vs. native. Crucially, for tiny files read just once, setting up `FUSE_PASSTHROUGH` actually costs *more* than returning the 8 KiB payload directly over `io_uring` (~6% slower).
+4. **Shared-memory bypass (Mini-USRBIO / DeepSeek 3FS style) reaches ~90–99% of native IOPS without FUSE on the data path** (and 54 GiB/s buffered), but requires custom client SDK integration—standard POSIX tools (`git`, `cargo`, `gcc`) cannot use it transparently.
+
+### What This Means for Building `merklefs`
+- **Do not write a Linux kernel module yet.** Modern Linux (6.14+) already gives us native-speed data reads in safe Rust via `FUSE_PASSTHROUGH` + `FUSE-over-io_uring`.
+- **Phase 1 design rule (hybrid fast path):**
+  - Run the daemon on **FUSE-over-`io_uring`** so metadata and `open()`/`close()` scale across CPUs at low CPU cost.
+  - Attach **`FUSE_PASSTHROUGH`** selectively—only for larger files (e.g., `> 16–32 KiB`) or with cached per-inode `backing_id` reuse—so one-shot tiny files don't pay the per-open ioctl setup tax.
+- **Clear bar for Phase 2 (FUSE-BPF or kernel `merklefs`):** Only move directory lookup and `open()` into the kernel if profiling real agent workloads (`rg`, `git`, builds) against Phase 1 shows that the remaining **3.8× small-file open gap** or cross-mount metadata RAM duplication is an actual end-to-end bottleneck.
+
+---
+
 ## 1. Benchmark Matrix Results
 
 | Workload | Native (`ext4`) | Classic `/dev/fuse` | FUSE-over-`io_uring` | `FUSE_PASSTHROUGH` | `io_uring` + Passthrough | Mini-USRBIO (Rust) |
