@@ -32,6 +32,11 @@ All **12 Rust crates** compile cleanly with zero warnings and pass **30/30 tests
 # Build release binaries (merklefsd, merklefs-casd, merklefs)
 cargo build --release -p merklefs-cli
 
+# Run the self-contained 4-act live demo (bare Git ingest, cold remote grep vs POSIX grep,
+# live edit + snapshot --push + cross-host clone + swap-subtree, and 20x sandbox fleet):
+bash bench/demo.sh                      # defaults: --files 25000 --clones 20
+bash bench/demo.sh --files 50000 --clones 50
+
 # 1a. Ingest directly from a bare Git repo (zero checkout!) + build MKTG v1 trigram index
 ROOT=$(merklefs ingest-git --cas /var/lib/merklefs/cas /srv/repos/monorepo.git main --index --pin main | jq -r .root_shard_id)
 
