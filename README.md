@@ -1,13 +1,75 @@
 # merklefs
 
-A format-agnostic, shard-addressed Merkle virtual filesystem with an in-daemon Copy-on-Write Delta Map, O(changed files) snapshotting, atomic subtree swaps, transport-agnostic CAS RPC, and native zero-hydration trigram search—built for ephemeral AI agent sandboxes, large monorepos, and multi-hundred-GB artifact trees.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-12%20crates%20%7C%2030%20tests-orange.svg)](#repository-layout)
+[![Linux 6.14+](https://img.shields.io/badge/Linux-6.14%2B%20FUSE%20io__uring%20%2B%20Passthrough-brightgreen.svg)](#whats-working--empirically-proven-linux-618)
 
-## Architecture Call (v0.1)
+A format-agnostic, shard-addressed Merkle virtual filesystem with an in-daemon Copy-on-Write Delta Map, sub-millisecond O(changed files) snapshotting, atomic subtree swaps, transport-agnostic CAS RPC, zero-hydration trigram code search, and direct bare-Git packfile ingestion—built for ephemeral AI agent sandboxes, large monorepos, and multi-hundred-GB artifact trees.
 
-- **Narrow-waist ABI:** Frozen canonical binary directory shards (`DirShard` / multi-level Prolly tree, `<=4 KiB` inline) + `ExtentShard` (`4 MiB` chunks with sparse holes) + content-addressed blobs (`Hash256`, domain-separated BLAKE3). Format adapters (Git, OCI, artifacts) stay in userspace.
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Adapters["Userspace Format Adapters (Zero Checkout)"]
+        GIT["merklefs-git<br/>Bare Git packfile / tree<br/>(collision-checked SHA-1 + git-map/v1)"]
+        DIR["ingest-dir<br/>Local directory ingester"]
+    end
+
+    subgraph ABI["Frozen Narrow-Waist CAS ABI (BLAKE3)"]
+        CAS["Shared NVMe CasStore<br/>DirShard (Prolly, <=4 KiB inline)<br/>ExtentShard (4 MiB chunks + sparse holes)<br/>MKTG v1 TrigramShard (sidecar)"]
+    end
+
+    subgraph Remote["VM-Friendly Trust Boundary (MKR1 Binary RPC)"]
+        CASD["merklefs-casd<br/>Unix / TCP / AF_VSOCK<br/>Closure-checked PUT + streamed OP_GET_INDEX"]
+    end
+
+    subgraph Sandbox["Guest / Host Sandbox Runtime (merklefsd)"]
+        FUSE["libfuse 3.18+ Frontend<br/>FUSE-over-io_uring + selective FUSE_PASSTHROUGH<br/>+ ClassicAsync off-ring AsyncFaultPool"]
+        VFS["MountInstance (Per-Sandbox)<br/>CoW Delta Map (XFS/btrfs FICLONE)<br/>3-Phase SNAPSHOT / CLONE / SWAP_SUBTREE"]
+        IDX["Zero-Hydration SearchEngine<br/>MKTG Index + Lock-Free OverlayTree<br/>+ Post-SNAPSHOT Merkle-Diff Reuse"]
+    end
+
+    GIT --> CAS
+    DIR --> CAS
+    CAS <-->|"OP_GET_META / OP_GET_BLOB / OP_GET_INDEX<br/>OP_HAS_OBJECTS / OP_PUT_* / OP_PIN_ROOT"| CASD
+    CASD <-->|"Cold lazy hydration + delta push"| FUSE
+    FUSE <--> VFS
+    VFS <--> IDX
+    IDX -->|"merklefs grep / candidates"| CLI["Agent / CLI / ripgrep"]
+    FUSE -->|"Standard POSIX syscalls"| CLI
+```
+
+### Design Principles
+
+- **Narrow-waist ABI:** Frozen canonical binary directory shards (`DirShard` / multi-level Prolly tree, `<=4 KiB` inline) + `ExtentShard` (`4 MiB` chunks with sparse holes) + content-addressed blobs (`Hash256`, domain-separated BLAKE3). Format adapters (Git, OCI, artifacts) stay cleanly decoupled in userspace.
 - **VM-friendly trust boundary:** Transport-agnostic binary streaming CAS RPC (`MKR1` over Unix, TCP, or `AF_VSOCK`) with server-side closure checks, principal-scoped CAS root pins, and read-only streamed trigram index fetch (`OP_GET_INDEX`).
-- **In-sandbox fast path:** Guest-side `libfuse 3.18+` over **FUSE-over-`io_uring`** + selective **`FUSE_PASSTHROUGH`** onto local NVMe CAS, with an in-memory CoW Delta Map (`FICLONE` reflinks on XFS/btrfs) for sub-millisecond `SNAPSHOT` pauses, O(1) `CLONE`, and live `SWAP_SUBTREE`.
+- **Measure before writing kernel code:** Guest-side `libfuse 3.18+` over **FUSE-over-`io_uring`** + selective **`FUSE_PASSTHROUGH`** onto local NVMe CAS already achieves **93–100% of Native XFS bulk read speed** and **~774 KiB/sandbox** across 50 simultaneous clones—deferring kernel/FUSE-BPF code until small-file open storms actually dominate real workloads.
 - **Zero-hydration code search:** Content-addressed `MKTG` v1 sidecar trigram indexes verified against Merkle `DirShard` metadata and merged lock-free with the live CoW Delta Map (`merklefs grep` & `merklefs candidates`), plus metadata-only Merkle-diff index reuse across `SNAPSHOT`s.
+
+## Live 4-Act Demo Output
+
+![merklefs 4-Act Live Demo on Linux 6.18](docs/demo-output.svg)
+
+Reproduce locally in ~15 seconds:
+
+```bash
+cargo build --release -p merklefs-cli
+bash bench/demo.sh                      # defaults: --files 25000 --clones 20
+bash bench/demo.sh --files 50000 --clones 50
+```
+
+## Evolution from `ProjGit` → Why `merklefs` Supersedes It
+
+`merklefs` was designed from lessons learned building a Git-coupled virtual filesystem (`ProjGit`) and rethinking virtualized monorepo storage for modern Linux 6.14+ kernels and multi-tenant AI agent fleets:
+
+| Dimension | `ProjGit` (Prior Gen) | `merklefs` (This Repo) |
+|---|---|---|
+| **Core Abstraction** | Coupled to Git objects, packfiles, and Git index semantics | **Format-agnostic Merkle narrow waist** (`DirShard` Prolly + `ExtentShard` + BLAKE3 CAS); Git is an isolated userspace adapter (`merklefs-git`) |
+| **Linux Fast Path** | Classic FUSE / host checkout virtualization | **Linux 6.14+ FUSE-over-`io_uring` + selective `FUSE_PASSTHROUGH`** (95.7% Native XFS 4K IOPS, 11.4 GiB/s direct, zero kernel module) |
+| **Mutations & Branching** | Local mutable overlay tied to a single checkout | **In-daemon CoW Delta Map (`FICLONE` reflinks)**: `0.24–0.34 ms` 100K-file `SNAPSHOT` seal pause, `17 ms` O(1) `CLONE`, live atomic `SWAP_SUBTREE` |
+| **VM / Multi-Host Isolation** | Single-host filesystem | **Transport-agnostic `MKR1` CAS RPC** (Unix / TCP / `AF_VSOCK`) with closure checks, principal-scoped CAS pins, delta `snapshot --push`, and off-ring fault isolation |
+| **Agent Code Search (`grep`)** | POSIX walk hydrates every untouched file from remote storage | **Native content-addressed `MKTG` v1 trigram search** (`merklefs grep`/`candidates`): `0` blobs on `candidates`, `5/10,007` blobs on 100k-file cold `grep` (**500× fewer blobs** than POSIX `grep`), live Delta-Map & post-`SNAPSHOT` Merkle-diff aware |
+| **Git Ingestion** | Tied to Git repo lifecycle | **Caller-isolated zero-checkout `merklefs-git`**: collision-checked SHA-1 packfile -> `DirShard` (`62 ms` incremental 50K-file commit = **33× faster** than `git checkout`) |
 
 ## What's Working & Empirically Proven (Linux 6.18)
 
@@ -61,6 +123,12 @@ merklefs-casd --cas /srv/cas --listen tcp://0.0.0.0:9443 --auth-token secret &
 merklefsd --cas /tmp/cold-cas --scratch /tmp/cold-scratch --sock /tmp/cold.sock \
   --remote tcp://host:9443 --auth-token secret --async-faults &
 ```
+
+## Honest Trade-offs & Roadmap
+
+- **Platform requirements:** Live FUSE mounts require **Linux 6.14+** (`CONFIG_FUSE_IO_URING=y`, `CONFIG_FUSE_PASSTHROUGH=y`) and `libfuse 3.17+`. The core ABI, CAS, RPC, Delta Map, trigram search engine, and Git adapter crates have zero FUSE dependency and build/test on any standard Linux host (verified in GitHub Actions CI). No Windows ProjFS or macOS frontend exists yet.
+- **Small-file `open()` gap (Phase 2 bar):** On 10K × 8 KiB small-file storms (W3), userspace `merklefsd` achieves **118.8k f/s (`--ro`) / 78.6k f/s (`--rw`)** (`172.9k f/s` on 2 KiB inline) vs. `322k f/s` Native XFS—a 2.1–4.1× remaining gap. If real agent workloads are ever bottlenecked by metadata open storms across hundreds of mounts per host, Phase 2 (FUSE-BPF or in-kernel read-only fast path) can consume the exact same frozen `MKDS`/`MKEX` binary shards without an ABI rewrite.
+- **Not yet implemented:** Reverse `merklefs export-git` (writing a snapshot back to a Git commit), OCI image layer adapter, cloud object-store backend (S3/Azure Blob) for `merklefs-casd`, and segmented lazily fetched trigram indexes for >1M-file cold `candidates`.
 
 ## Docs
 
