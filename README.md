@@ -1,12 +1,57 @@
 # merklefs
 
-A format-agnostic, shard-addressed Merkle virtual filesystem with an in-driver Copy-on-Write delta map, O(changed files) snapshotting, and atomic subtree swaps—built for ephemeral AI agent sandboxes, large monorepos, and multi-hundred-GB artifact trees.
+A format-agnostic, shard-addressed Merkle virtual filesystem with an in-daemon Copy-on-Write Delta Map, O(changed files) snapshotting, atomic subtree swaps, transport-agnostic CAS RPC, and native zero-hydration trigram search—built for ephemeral AI agent sandboxes, large monorepos, and multi-hundred-GB artifact trees.
 
 ## Architecture Call (v0.1)
 
-- **Narrow-waist ABI:** Canonical sorted binary directory shards (`shard_id`) + content-addressed blobs (`content_id`). Format adapters (Git, artifact manifests, OCI) stay in userspace.
-- **VM-friendly trust boundary:** Transport-agnostic CAS RPC trait (`GET_SHARD`, `GET_BLOB`, `PUT_BLOB`)—local direct for containers/dev, `virtio-vsock`/TCP for Firecracker and Kata microVMs (no `virtiofs` host-path attack surface).
-- **In-sandbox fast path:** Guest-side FUSE-over-`io_uring` + `FUSE_PASSTHROUGH` onto local scratch, with a CoW Delta Map (`FICLONE` reflinks) for O(changed files) per-turn snapshots and O(1) clones.
+- **Narrow-waist ABI:** Frozen canonical binary directory shards (`DirShard` / multi-level Prolly tree, `<=4 KiB` inline) + `ExtentShard` (`4 MiB` chunks with sparse holes) + content-addressed blobs (`Hash256`, domain-separated BLAKE3). Format adapters (Git, OCI, artifacts) stay in userspace.
+- **VM-friendly trust boundary:** Transport-agnostic binary streaming CAS RPC (`MKR1` over Unix, TCP, or `AF_VSOCK`) with server-side closure checks, principal-scoped CAS root pins, and read-only streamed trigram index fetch (`OP_GET_INDEX`).
+- **In-sandbox fast path:** Guest-side `libfuse 3.18+` over **FUSE-over-`io_uring`** + selective **`FUSE_PASSTHROUGH`** onto local NVMe CAS, with an in-memory CoW Delta Map (`FICLONE` reflinks on XFS/btrfs) for sub-millisecond `SNAPSHOT` pauses, O(1) `CLONE`, and live `SWAP_SUBTREE`.
+- **Zero-hydration code search:** Content-addressed `MKTG` v1 sidecar trigram indexes verified against Merkle `DirShard` metadata and merged lock-free with the live CoW Delta Map (`merklefs grep` & `merklefs candidates`), plus metadata-only Merkle-diff index reuse across `SNAPSHOT`s.
+
+## What's Working & Empirically Proven (Linux 6.18)
+
+All **11 Rust crates** compile cleanly with zero warnings and pass **27/27 tests** (including live Linux 6.18 FUSE, cross-host lazy sandbox push/clone, 150 ms remote fault isolation, and Delta-Map differential search tests).
+
+| Capability | Measured Result (Linux 6.18, Ryzen 7 7800X3D) | Reference |
+|---|---:|---|
+| **16 MiB Bulk Read (`FUSE_PASSTHROUGH`)** | **763.2k** 4K IOPS (`95.7%` Native XFS), **11.4 GiB/s** direct seq | [Phase 1 Results](docs/phase1-results.md) |
+| **Chunked 64 MiB (`ExtentShard` + `io_uring`)** | **177.3k** 4K IOPS, **12.4 GiB/s** direct, `2.07 ms` 1-chunk CoW snapshot (`cow_reflinks=1, cow_copies=0`) | [Phase 1 Results](docs/phase1-results.md) |
+| **W3 Small-File Storm (10K × 8K / 2K inline)** | **118.8k** f/s (`--ro`), **78.6k** f/s (`--rw` +14% via per-inode `attr_timeout`), **172.9k** f/s (2K inline) | [Phase 1 Results](docs/phase1-results.md) |
+| **Durable NVMe 100K-File `SNAPSHOT` (`fsync`)** | **`0.24–0.34 ms` writer seal pause** (`cow_reflinks=20, cow_copies=0` on XFS) | [Phase 1 Results](docs/phase1-results.md) |
+| **50× Simultaneous Sandbox `CLONE`s (100K files)** | **`17.2 ms / mount`**, **`~774 KiB` daemon `VmRSS` / sandbox** (1 shared shard cache) | [Phase 1 Results](docs/phase1-results.md) |
+| **Remote CAS Fault Isolation (`--async-faults`)** | `150 ms` remote miss on file A leaves cached reads on file B unblocked (`<1 ms`) | [Track 1 Design](docs/track1-cas-rpc-design.md) |
+| **100,002-File Cold-CAS `merklefs candidates`** | **`0` blobs hydrated** (`0.36 ms` warm; `863 ms` cold stream + 100k Merkle `DocTable` verify) | [Track 2 Design](docs/track2-trigram-index-design.md) |
+| **100,002-File Cold-CAS `merklefs grep`** | **`5 / 10,007` blobs hydrated** (`24.5 KiB`, `15.6 ms` cold / **`0.52 ms`** warm; skips 2×5 MiB binaries) | [Track 2 Design](docs/track2-trigram-index-design.md) |
+| **Live Edit & Post-`SNAPSHOT` `merklefs grep`** | **`0.42 ms`** live FUSE edit; **`0.55 ms`** post-`SNAPSHOT` Merkle-diff reuse (**`0` unchanged blobs hydrated**) | [Track 2 Design](docs/track2-trigram-index-design.md) |
+
+## Quickstart (Linux 6.14+ with `libfuse 3.17+` & `liburing 2.9+`)
+
+```bash
+# Build release binaries (merklefsd, merklefs-casd, merklefs)
+cargo build --release -p merklefs-cli
+
+# 1. Start a local daemon, ingest a repo, and build its content-addressed MKTG v1 trigram index
+merklefsd --cas /var/lib/merklefs/cas --scratch /var/lib/merklefs/scratch --sock /tmp/mfs.sock &
+ROOT=$(merklefs --sock /tmp/mfs.sock ingest-dir /path/to/repo --index | jq -r .root_shard_id)
+
+# 2. Mount writable sandbox (O(1) mount, FUSE-over-io_uring + FUSE_PASSTHROUGH + FICLONE CoW)
+merklefs --sock /tmp/mfs.sock mount "$ROOT" /mnt/sandbox-1 --name sb1
+
+# 3. Zero-hydration code search (live Delta-Map aware, or feed candidates to ripgrep)
+merklefs --sock /tmp/mfs.sock grep sb1 "fn main"
+merklefs --sock /tmp/mfs.sock candidates -0 sb1 "fn main" | xargs -0 -I{} rg "fn main" "/mnt/sandbox-1/{}"
+
+# 4. Sub-millisecond snapshot, O(1) clone, and atomic subtree swap
+SNAP=$(merklefs --sock /tmp/mfs.sock snapshot sb1 --pin turn-1 | jq -r .new_root_shard_id)
+merklefs --sock /tmp/mfs.sock clone "$SNAP" /mnt/sandbox-2 --name sb2
+merklefs --sock /tmp/mfs.sock swap-subtree sb2 vendor "$NEW_VENDOR_SHARD"
+
+# 5. Cross-host / microVM lazy sandboxes (Unix, TCP, or AF_VSOCK)
+merklefs-casd --cas /srv/cas --listen tcp://0.0.0.0:9443 --auth-token secret &
+merklefsd --cas /tmp/cold-cas --scratch /tmp/cold-scratch --sock /tmp/cold.sock \
+  --remote tcp://host:9443 --auth-token secret --async-faults &
+```
 
 ## Docs
 
