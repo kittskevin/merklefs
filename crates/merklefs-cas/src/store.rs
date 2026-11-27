@@ -438,10 +438,14 @@ impl CasStore {
             fs::create_dir_all(&d)?;
         }
 
-        // Crash recovery: sweep any orphaned staging files left in `tmp/`.
+        // Crash recovery: sweep orphaned staging files left in `tmp/` ONLY from dead PIDs
+        // (preserving any live sibling process's in-flight staging files).
         if let Ok(rd) = fs::read_dir(&tmp_dir) {
             for ent in rd.flatten() {
-                let _ = fs::remove_file(ent.path());
+                let p = ent.path();
+                if is_tmp_file_from_dead_pid(&p) {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
 
@@ -1122,7 +1126,26 @@ impl CasStore {
             sweep_subdir(&base, kind, &reachable, &mut report)?;
         }
         self.sweep_trigram_indexes(&reachable, &mut report)?;
+        self.sweep_git_map(&reachable, &mut report)?;
+        if report.evicted_objects > 0 {
+            self.complete_meta.write().clear();
+            self.shard_cache.clear();
+        }
         Ok(report)
+    }
+
+    fn sweep_git_map(
+        &self,
+        reachable: &HashSet<(ObjectKind, Hash256)>,
+        report: &mut GcReport,
+    ) -> io::Result<()> {
+        // Sweep orphaned tree map entries (48B binary: [0..32] = DirShard target_id).
+        let trees_root = self.cfg.root.join("git-map").join("v1").join("trees");
+        sweep_git_map_dir(&trees_root, true, reachable, report)?;
+        // Sweep orphaned blob map entries (41B binary: [0] = kind (1=Blob, 2=Extent), [1..33] = target_id).
+        let blobs_root = self.cfg.root.join("git-map").join("v1").join("blobs");
+        sweep_git_map_dir(&blobs_root, false, reachable, report)?;
+        Ok(())
     }
 
     fn index_blob_path(&self, index_id: Hash256) -> PathBuf {
@@ -1436,6 +1459,74 @@ fn collect_roots_in_dir(dir: &Path, out: &mut Vec<Hash256>) {
             out.push(h);
         }
     }
+}
+
+fn is_tmp_file_from_dead_pid(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    // Staging names follow `<prefix>-<pid>-<seq>.tmp` (e.g. `stage-1234-5.tmp`).
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() >= 3 {
+        if let Ok(pid) = parts[1].parse::<u32>() {
+            if pid > 0 && Path::new(&format!("/proc/{pid}")).exists() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sweep_git_map_dir(
+    base: &Path,
+    is_tree: bool,
+    reachable: &HashSet<(ObjectKind, Hash256)>,
+    report: &mut GcReport,
+) -> io::Result<()> {
+    let Ok(l1) = fs::read_dir(base) else {
+        return Ok(());
+    };
+    for d1 in l1.flatten() {
+        let Ok(l2) = fs::read_dir(d1.path()) else {
+            continue;
+        };
+        for d2 in l2.flatten() {
+            let Ok(files) = fs::read_dir(d2.path()) else {
+                continue;
+            };
+            for ent in files.flatten() {
+                let p = ent.path();
+                let keep = match fs::read(&p) {
+                    Ok(bytes) if is_tree && bytes.len() == 48 => {
+                        let id = Hash256(bytes[0..32].try_into().unwrap());
+                        reachable.contains(&(ObjectKind::DirShard, id))
+                    }
+                    Ok(bytes) if !is_tree && bytes.len() == 41 => {
+                        let kind = match bytes[0] {
+                            1 => Some(ObjectKind::Blob),
+                            2 => Some(ObjectKind::ExtentShard),
+                            _ => None,
+                        };
+                        kind.is_some_and(|k| {
+                            let id = Hash256(bytes[1..33].try_into().unwrap());
+                            reachable.contains(&(k, id))
+                        })
+                    }
+                    _ => false,
+                };
+                if keep {
+                    report.kept_objects += 1;
+                } else {
+                    let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        report.evicted_objects += 1;
+                        report.reclaimed_bytes += sz;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sweep_subdir(

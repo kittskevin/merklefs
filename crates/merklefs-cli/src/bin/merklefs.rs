@@ -10,10 +10,14 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use merklefs_cas::{CasConfig, CasStore, NoopFetcher};
+use merklefs_cas_rpc::{CasRpcClient, ClientConfig, RpcEndpoint};
 use merklefs_cli::rpc::{
     recv_response, send_request, RpcRequest, RpcResponse, DEFAULT_SOCK_PATH,
 };
 use merklefs_format::Hash256;
+use merklefs_git::{
+    ingest_git_rev, GitIngestOptions, MtimePolicy, SubmoduleMode, SymlinkPolicy,
+};
 use merklefs_index::{
     build_trigram_index, CandidatesResult, GrepResult, DEFAULT_MAX_INDEXED_FILE_BYTES,
 };
@@ -24,6 +28,7 @@ fn usage(prog: &str) {
          \n\
          Commands:\n\
            ingest-dir <src_dir> [--index]\n\
+           ingest-git --cas <dir> <repo_path> [rev] [--index] [--pin <name>] [--remote <uri> [--auth-token <tok>]] [--submodule-mode empty-dir|skip|error] [--safe-symlinks] [--mtime-ns <i64> | --use-commit-time] [--no-fsync]\n\
            index [--cas <dir>] <root_shard_id> | index --mount <mount_id>\n\
            candidates <mount_id> <pattern> [-F] [-i] [--binary] [--prefix <dir>] [--null|-0] [--max-candidates N] [--require-index] [--json]\n\
            grep <mount_id> <pattern> [-F] [-i] [--binary] [--prefix <dir>] [--max-matches N] [--max-hydrate-bytes N] [-l] [--require-index] [--json]\n\
@@ -95,6 +100,122 @@ fn main() {
             fds.push(dir_file.as_raw_fd());
             _owned_dir = Some(dir_file);
             RpcRequest::IngestDir { build_index }
+        }
+        "ingest-git" => {
+            let mut cas_dir: Option<PathBuf> = None;
+            let mut remote_uri: Option<String> = None;
+            let mut auth_token: Option<String> = None;
+            let mut durable_fsync = true;
+            let mut opts = GitIngestOptions::default();
+            let mut pos: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--cas" if i + 1 < rest.len() => {
+                        cas_dir = Some(PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--index" => {
+                        opts.build_index = true;
+                        i += 1;
+                    }
+                    "--pin" if i + 1 < rest.len() => {
+                        opts.pin_name = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--remote" if i + 1 < rest.len() => {
+                        remote_uri = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--auth-token" if i + 1 < rest.len() => {
+                        auth_token = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--submodule-mode" if i + 1 < rest.len() => {
+                        opts.submodule_mode = match rest[i + 1].as_str() {
+                            "empty-dir" => SubmoduleMode::EmptyDir,
+                            "skip" => SubmoduleMode::Skip,
+                            "error" => SubmoduleMode::Error,
+                            other => {
+                                eprintln!("Invalid --submodule-mode '{other}' (expected empty-dir|skip|error)");
+                                std::process::exit(2);
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--safe-symlinks" => {
+                        opts.symlink_policy = SymlinkPolicy::SafeRelative;
+                        i += 1;
+                    }
+                    "--use-commit-time" => {
+                        opts.mtime_policy = MtimePolicy::CommitTime;
+                        i += 1;
+                    }
+                    "--mtime-ns" if i + 1 < rest.len() => {
+                        let ns: i64 = rest[i + 1].parse().expect("invalid --mtime-ns");
+                        opts.mtime_policy = MtimePolicy::Fixed(ns);
+                        i += 2;
+                    }
+                    "--no-fsync" => {
+                        durable_fsync = false;
+                        i += 1;
+                    }
+                    arg if !arg.starts_with('-') => {
+                        pos.push(arg.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Unknown ingest-git option: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let Some(cas_path) = cas_dir else {
+                eprintln!("Usage: merklefs ingest-git --cas <dir> <repo_path> [rev] [--index] [--pin <name>] [--remote <uri>]");
+                std::process::exit(2);
+            };
+            if pos.is_empty() || pos.len() > 2 {
+                eprintln!("Usage: merklefs ingest-git --cas <dir> <repo_path> [rev]");
+                std::process::exit(2);
+            }
+            let repo_path = PathBuf::from(&pos[0]);
+            let rev = pos.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
+            let mut cas_cfg = CasConfig::new(cas_path);
+            cas_cfg.durable_fsync = durable_fsync;
+            let cas = CasStore::open(cas_cfg, Arc::new(NoopFetcher)).unwrap_or_else(|e| {
+                eprintln!("open CAS failed: {e}");
+                std::process::exit(1);
+            });
+            let report = ingest_git_rev(&cas, &repo_path, rev, &opts).unwrap_or_else(|e| {
+                eprintln!("ingest-git failed: {e}");
+                std::process::exit(1);
+            });
+            let mut val = serde_json::to_value(&report).unwrap();
+            if let Some(uri) = remote_uri {
+                let ep = RpcEndpoint::parse(&uri).unwrap_or_else(|e| {
+                    eprintln!("invalid --remote URI: {e}");
+                    std::process::exit(2);
+                });
+                let mut ccfg = ClientConfig::new(ep);
+                ccfg.auth_token = auth_token;
+                let client = CasRpcClient::new(ccfg);
+                let root_id = Hash256::from_hex(&report.root_shard_id).unwrap();
+                let ps = client
+                    .push_tree_delta(&cas, root_id, opts.pin_name.as_deref())
+                    .unwrap_or_else(|e| {
+                        eprintln!("remote push failed: {e}");
+                        std::process::exit(1);
+                    });
+                val["push"] = serde_json::json!({
+                    "pruned_subtrees": ps.pruned_subtrees,
+                    "blobs_uploaded": ps.blobs_uploaded,
+                    "extents_uploaded": ps.extents_uploaded,
+                    "shards_uploaded": ps.shards_uploaded,
+                    "bytes_uploaded": ps.bytes_uploaded,
+                });
+            }
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            return;
         }
         "index" => {
             let mut cas_dir: Option<PathBuf> = None;

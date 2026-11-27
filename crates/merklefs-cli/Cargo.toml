@@ -21,6 +21,7 @@ merklefs-cas = { path = "../merklefs-cas" }
 merklefs-cas-rpc = { path = "../merklefs-cas-rpc" }
 merklefs-delta = { path = "../merklefs-delta" }
 merklefs-fs = { path = "../merklefs-fs" }
+merklefs-git = { path = "../merklefs-git" }
 merklefs-index = { path = "../merklefs-index" }
 merklefs-fuse = { path = "../merklefs-fuse" }
 usrbio-proto = { path = "../../usrbio-proto" }

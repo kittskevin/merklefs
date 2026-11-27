@@ -1,0 +1,23 @@
+[package]
+name = "merklefs-git"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-checkout, SHA-1-verified direct Git object-store to merklefs DirShard format adapter"
+
+[dependencies]
+blake3 = "1.5"
+gix-hash = { version = "0.29", features = ["sha1"] }
+gix-object = "0.67"
+gix-odb = "0.88"
+gix-pack = { version = "0.78", features = ["pack-cache-lru-dynamic"] }
+merklefs-cas = { path = "../merklefs-cas" }
+merklefs-format = { path = "../merklefs-format" }
+merklefs-index = { path = "../merklefs-index" }
+serde = { version = "1", features = ["derive"] }
+sha1-checked = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+merklefs-cas-rpc = { path = "../merklefs-cas-rpc" }
+merklefs-fs = { path = "../merklefs-fs" }
+tempfile = "3"

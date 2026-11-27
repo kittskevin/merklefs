@@ -159,6 +159,17 @@ impl ShardCache {
         }
     }
 
+    /// Clear all cached metadata shards (called after GC eviction so evicted shards
+    /// are never served from RAM as still-present).
+    pub fn clear(&self) {
+        for bucket in &self.buckets {
+            let mut b = bucket.lock();
+            b.map.clear();
+            b.lru.clear();
+            b.bytes = 0;
+        }
+    }
+
     pub fn put_dir(&self, shard: Arc<ValidatedShard>) {
         let id = shard.id();
         let mut b = self.buckets[Self::bucket_idx(&id)].lock();

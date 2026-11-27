@@ -11,7 +11,7 @@ A format-agnostic, shard-addressed Merkle virtual filesystem with an in-daemon C
 
 ## What's Working & Empirically Proven (Linux 6.18)
 
-All **11 Rust crates** compile cleanly with zero warnings and pass **27/27 tests** (including live Linux 6.18 FUSE, cross-host lazy sandbox push/clone, 150 ms remote fault isolation, and Delta-Map differential search tests).
+All **12 Rust crates** compile cleanly with zero warnings and pass **30/30 tests** (including live Linux 6.18 FUSE, cross-host lazy sandbox push/clone, 150 ms remote fault isolation, Delta-Map differential search, and bare packfile Git ingestion tests).
 
 | Capability | Measured Result (Linux 6.18, Ryzen 7 7800X3D) | Reference |
 |---|---:|---|
@@ -24,6 +24,7 @@ All **11 Rust crates** compile cleanly with zero warnings and pass **27/27 tests
 | **100,002-File Cold-CAS `merklefs candidates`** | **`0` blobs hydrated** (`0.36 ms` warm; `863 ms` cold stream + 100k Merkle `DocTable` verify) | [Track 2 Design](docs/track2-trigram-index-design.md) |
 | **100,002-File Cold-CAS `merklefs grep`** | **`5 / 10,007` blobs hydrated** (`24.5 KiB`, `15.6 ms` cold / **`0.52 ms`** warm; skips 2×5 MiB binaries) | [Track 2 Design](docs/track2-trigram-index-design.md) |
 | **Live Edit & Post-`SNAPSHOT` `merklefs grep`** | **`0.42 ms`** live FUSE edit; **`0.55 ms`** post-`SNAPSHOT` Merkle-diff reuse (**`0` unchanged blobs hydrated**) | [Track 2 Design](docs/track2-trigram-index-design.md) |
+| **50K-File Bare Git `ingest-git` (Zero Checkout)** | **`62 ms`** incremental commit (10 changed files, **`99/100` subtrees reused**, **33× faster** than `git checkout`); `5.06 s` cold + `--index` | [Track 3 Design](docs/track3-git-adapter-design.md) |
 
 ## Quickstart (Linux 6.14+ with `libfuse 3.17+` & `liburing 2.9+`)
 
@@ -31,7 +32,10 @@ All **11 Rust crates** compile cleanly with zero warnings and pass **27/27 tests
 # Build release binaries (merklefsd, merklefs-casd, merklefs)
 cargo build --release -p merklefs-cli
 
-# 1. Start a local daemon, ingest a repo, and build its content-addressed MKTG v1 trigram index
+# 1a. Ingest directly from a bare Git repo (zero checkout!) + build MKTG v1 trigram index
+ROOT=$(merklefs ingest-git --cas /var/lib/merklefs/cas /srv/repos/monorepo.git main --index --pin main | jq -r .root_shard_id)
+
+# 1b. Or start merklefsd and ingest an existing local directory
 merklefsd --cas /var/lib/merklefs/cas --scratch /var/lib/merklefs/scratch --sock /tmp/mfs.sock &
 ROOT=$(merklefs --sock /tmp/mfs.sock ingest-dir /path/to/repo --index | jq -r .root_shard_id)
 
@@ -63,6 +67,7 @@ merklefsd --cas /tmp/cold-cas --scratch /tmp/cold-scratch --sock /tmp/cold.sock 
 - [Phase 1: Live Benchmark Results](docs/phase1-results.md)
 - [Track 1: Transport-Agnostic CAS RPC & Async Faulting Design](docs/track1-cas-rpc-design.md)
 - [Track 2: Content-Addressed Trigram Search (`merklefs grep` & `merklefs candidates`)](docs/track2-trigram-index-design.md)
+- [Track 3: Zero-Checkout Git-to-`DirShard` Format Adapter (`merklefs-git`)](docs/track3-git-adapter-design.md)
 
 ## Repository Layout
 
@@ -72,6 +77,7 @@ merklefsd --cas /tmp/cold-cas --scratch /tmp/cold-scratch --sock /tmp/cold.sock 
 - `crates/merklefs-delta/` — Per-mount CoW Delta Map, scratch manager (`FICLONE`), immutable `FrozenLayer`, and atomic `RebasePlan`
 - `crates/merklefs-fs/` — Portable multi-mount VFS engine, 3-phase `SNAPSHOT`/`ADVANCE_BASE` materializer, `SWAP_SUBTREE`, lock-free `OverlayTree` search snapshots, local-dir ingester, differential test suite
 - `crates/merklefs-index/` — Content-addressed `MKTG` v1 trigram index builder/validator, sound `regex-syntax` query planner + multiline verifier, Merkle-diff post-`SNAPSHOT` reuse, and Delta-Map-aware `SearchEngine`
+- `crates/merklefs-git/` — Zero-checkout, collision-checked SHA-1 direct Git packfile/tree -> `DirShard` adapter with repo-scoped incremental `git-map/v1` caching and strict `.git` confinement
 - `crates/merklefs-fuse/` — Thin `libfuse 3.18+` low-level bindings (`FUSE-over-io_uring`, `ClassicAsync` off-ring `AsyncFaultPool`, kernel-compliant `FuseIoMode`, refcounted LRU `FUSE_PASSTHROUGH`, atomic per-inode `--rw` `attr_timeout`)
 - `crates/merklefs-cli/` — `merklefsd` multi-mount daemon (`SO_PEERCRED` + `SCM_RIGHTS`), `merklefs-casd` CAS server, and `merklefs` control CLI (`ingest-dir`, `index`, `candidates`, `grep`, `mount`, `snapshot`, `clone`, `swap-subtree`)
 - `bench/` — Phase 0 (`run_all.sh`) & Phase 1 (`run_phase1_bench.sh`) harnesses, `fio` jobs, C11 `w3_smallfile`, parser, and chart generator

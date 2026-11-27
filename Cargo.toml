@@ -9,6 +9,7 @@ members = [
     "crates/merklefs-delta",
     "crates/merklefs-fs",
     "crates/merklefs-index",
+    "crates/merklefs-git",
     "crates/merklefs-fuse",
     "crates/merklefs-cli",
 ]
