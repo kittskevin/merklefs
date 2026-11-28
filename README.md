@@ -9,10 +9,10 @@
 
 Written in Rust across 12 modular crates, it eliminates multi-minute checkouts and cold-`grep` download storms for ephemeral AI coding sandboxes, CI runners, and large monorepos.
 
-- **Near-native bulk read speed in userspace:** Cached file reads bypass userspace via `FUSE_PASSTHROUGH` with no kernel module required (~93–100% of native XFS on RAM-backed 16 MiB benchmarks).
+- **Near-native bulk read speed in userspace:** Cached file reads bypass userspace via `FUSE_PASSTHROUGH` with no kernel module required (~93–100% of an in-memory XFS filesystem on 16 MiB benchmarks, isolating filesystem overhead from SSD speed).
 - **Sub-millisecond snapshot pauses & dense sandboxes:** `< 0.5 ms` writer pause to snapshot a 100K-file workspace (even with durable NVMe `fsync`), and `< 1 MiB` daemon RAM per sandbox (~17 ms/mount across 50 simultaneous clones).
-- **O(matches) cold code search:** Native trigram search hydrates `0` file blobs for candidate listing and fetches only matching files on `grep` (instead of scanning and downloading the whole repo).
-- **O(changed) zero-checkout Git ingestion:** Converts bare Git packfiles directly into Merkle trees, reusing unchanged subtrees across commits (~60 ms for a 10-file commit in a 50K-file repo vs. ~2 s for a full `git checkout`).
+- **Zero-hydration cold code search:** Content-addressed trigram indexes narrow queries to candidate files in memory—hydrating `0` file blobs for candidate listing and fetching only candidate files (plus live local edits) on `grep`, instead of downloading the whole repo.
+- **Incremental zero-checkout Git ingestion:** Reads bare Git packfiles directly into Merkle trees and skips untouched subdirectories by reusing cached tree hashes across commits (~60 ms for a 10-file commit in a 50K-file repo vs. ~2 s for a full `git checkout`).
 
 ## Live 4-Act Demo
 
@@ -32,7 +32,7 @@ Measured on AMD Ryzen 7 7800X3D (Linux `6.18.58`, `libfuse 3.18.3`, `liburing 2.
 
 | Workload | Measured Result | Full Breakdown |
 |---|---|---|
-| **Bulk Reads (`FUSE_PASSTHROUGH`)** | **763k** 4K IOPS (~96% of RAM-backed XFS), **11.4 GiB/s** direct sequential | [Phase 1 Results](docs/phase1-results.md) |
+| **Bulk Reads (`FUSE_PASSTHROUGH`)** | **763k** 4K IOPS (~96% of in-memory XFS), **11.4 GiB/s** direct sequential | [Phase 1 Results](docs/phase1-results.md) |
 | **100K-File Durable Snapshot (`fsync`)** | **`< 0.5 ms`** writer pause (`0.24–0.34 ms` measured; XFS reflinks, `0` byte copies) | [Phase 1 Results](docs/phase1-results.md) |
 | **50 Simultaneous Writable Clones** | **~17 ms / sandbox**, **`< 1 MiB`** daemon RAM per sandbox (`~774 KiB` measured) | [Phase 1 Results](docs/phase1-results.md) |
 | **100K-File Cold Remote Code Search** | **0** blobs fetched on `candidates` (`< 1 ms` warm); **5 / 10,007** blobs on `grep` (`< 1 ms` warm) | [Track 2 Design & Results](docs/track2-trigram-index-design.md) |
@@ -74,8 +74,8 @@ flowchart TB
 | **Linux Data Path** | Classic FUSE / host checkout virtualization | Linux 6.14+ FUSE-over-`io_uring` + selective `FUSE_PASSTHROUGH` (near-native bulk reads, no kernel module) |
 | **Snapshots & Branching** | Local mutable overlay tied to one checkout | In-daemon CoW delta map (`< 0.5 ms` 100K-file snapshot pause, O(1) clones, live atomic subtree swap) |
 | **Multi-Host / VM Isolation** | Single-host filesystem | Transport-agnostic streaming RPC (Unix / TCP / `AF_VSOCK`) with delta push and async fault isolation |
-| **Code Search (`grep`)** | POSIX tree walk hydrates untouched remote files | Native trigram index + live delta overlay (hydrates only matching files, `0` blobs for candidate listing) |
-| **Git Ingestion** | Coupled to working-tree lifecycle | Direct collision-checked SHA-1 packfile ingestion with O(changed) subtree reuse (zero checkout) |
+| **Code Search (`grep`)** | POSIX tree walk hydrates untouched remote files | Native trigram index + live delta overlay (hydrates only matching candidate files, `0` blobs for candidate listing) |
+| **Git Ingestion** | Coupled to working-tree lifecycle | Direct collision-checked SHA-1 packfile ingestion that skips untouched subtrees across commits (zero checkout) |
 
 ## Quickstart (Linux 6.14+ with `libfuse 3.17+` & `liburing 2.9+`)
 
