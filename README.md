@@ -14,17 +14,26 @@ Written in Rust across 12 modular crates, it eliminates multi-minute checkouts a
 - **Zero-hydration cold code search:** Content-addressed trigram indexes narrow queries to candidate files in memory—hydrating `0` file blobs for candidate listing and fetching only candidate files (plus live local edits) on `grep`, instead of downloading the whole repo.
 - **Incremental zero-checkout Git ingestion:** Reads bare Git packfiles directly into Merkle trees and skips untouched subdirectories by reusing cached tree hashes across commits (~60 ms for a 10-file commit in a 50K-file repo vs. ~2 s for a full `git checkout`).
 
-## Live 4-Act Demo
+## High-Level Architecture
 
-![merklefs 4-Act Live Demo on Linux 6.18](docs/demo-output.svg)
+`merklefs` separates **source formats** (bare Git repos, local directories, future OCI layers) from a **frozen content-addressed storage layer** and a **fast per-sandbox FUSE runtime**—see [`docs/architecture.md`](docs/architecture.md) for the full architectural walkthrough.
 
-Reproduce locally in ~15 seconds on Linux 6.14+:
+![merklefs High-Level System Architecture](docs/diagrams/architecture-overview.svg)
 
-```bash
-cargo build --release -p merklefs-cli
-bash bench/demo.sh                      # defaults: --files 25000 --clones 20
-bash bench/demo.sh --files 50000 --clones 50
-```
+### Copy-on-Write Snapshots, Instant Clones & Live Subtree Swaps
+
+![Copy-on-Write Delta Map, 3-Phase Snapshots, Clones, and Subtree Swaps](docs/diagrams/cow-snapshot-lifecycle.svg)
+
+### Zero-Hydration Code Search
+
+![Zero-Hydration Code Search vs Naive POSIX Grep](docs/diagrams/zero-hydration-search.svg)
+
+### Core Design Calls
+
+- **Format-agnostic narrow waist:** Every tree is stored as canonical, sorted binary directory shards (inlining files up to 4 KiB) plus content-addressed blobs and 4 MiB chunks for large files. Git stays an isolated userspace adapter rather than leaking into the filesystem core.
+- **Measure before writing kernel code:** Phase 0 proved that modern Linux `FUSE_PASSTHROUGH` + `FUSE-over-io_uring` already delivers near-native bulk read speed in userspace—avoiding kernel-module complexity while keeping a frozen binary ABI if a future in-kernel fast path is ever justified.
+- **Non-blocking copy-on-write mutations:** Each sandbox holds a lightweight in-memory delta map backed by `FICLONE` reflinks, giving `< 0.5 ms` snapshot pauses, instant clones, and live atomic subtree swaps (`vendor/`, `node_modules/`).
+- **Zero-hydration code search:** Content-addressed trigram indexes are verified against Merkle directory metadata, merged lock-free with live uncommitted edits, and reused across snapshots via metadata-only Merkle diffs.
 
 ## Headline Benchmarks (Linux 6.18)
 
@@ -38,31 +47,6 @@ Measured on AMD Ryzen 7 7800X3D (Linux `6.18.58`, `libfuse 3.18.3`, `liburing 2.
 | **100K-File Cold Remote Code Search** | **0** blobs fetched on `candidates` (`< 1 ms` warm); **5 / 10,007** blobs on `grep` (`< 1 ms` warm) | [Track 2 Design & Results](docs/track2-trigram-index-design.md) |
 | **50K-File Bare Git Ingestion (Zero Checkout)** | **~60 ms** incremental commit (`10` changed files, `99/100` subtrees reused vs. `~2 s` `git checkout`) | [Track 3 Design & Results](docs/track3-git-adapter-design.md) |
 | **Remote Miss Fault Isolation** | `150 ms` remote blob miss leaves concurrent cached reads unblocked (`<1 ms`) | [Track 1 Design](docs/track1-cas-rpc-design.md) |
-
-## Architecture
-
-`merklefs` separates **source formats** (Git, local directories, future OCI layers) from a **frozen content-addressed storage layer** and a **fast per-sandbox FUSE runtime**:
-
-```mermaid
-flowchart TB
-    L1["1. Format Adapters (Userspace, Zero Checkout)<br/>Bare Git packfile importer (merklefs-git) · Local directory ingester"]
-    L2["2. Content-Addressed Storage Layer<br/>Immutable Merkle directory trees · Chunked large files · Sidecar trigram indexes"]
-    L3["3. Remote Storage Server (merklefs-casd)<br/>Streaming binary RPC over Unix, TCP, or AF_VSOCK · Integrity-checked writes"]
-    L4["4. Per-Sandbox FUSE Daemon (merklefsd)<br/>FUSE-over-io_uring + selective passthrough · Copy-on-Write Delta Map · Live trigram grep"]
-    U["POSIX Apps, Compilers & AI Coding Agents"]
-
-    L1 --> L2
-    L2 <-->|"Lazy fetch & delta push"| L3
-    L3 <-->|"VM / cross-host boundary"| L4
-    L4 <-->|"Standard files + native grep/candidates"| U
-```
-
-### Core Design Calls
-
-- **Format-agnostic narrow waist:** Every tree is stored as canonical, sorted binary directory shards (inlining files up to 4 KiB) plus content-addressed blobs and 4 MiB chunks for large files. Git stays an isolated userspace adapter rather than leaking into the filesystem core.
-- **Measure before writing kernel code:** Phase 0 proved that modern Linux `FUSE_PASSTHROUGH` + `FUSE-over-io_uring` already delivers native bulk read speed in userspace—avoiding kernel-module complexity while leaving a clean binary ABI if a future in-kernel fast path is ever justified.
-- **Instant copy-on-write mutations:** Each sandbox holds a lightweight in-memory delta map backed by `FICLONE` reflinks, giving sub-millisecond snapshot pauses, O(1) clones, and live atomic subtree swaps (`vendor/`, `node_modules/`).
-- **Zero-hydration code search:** Content-addressed trigram indexes are verified against Merkle directory metadata, merged lock-free with live uncommitted edits, and reused across snapshots via metadata-only Merkle diffs.
 
 ## Evolution from `ProjGit` → Why `merklefs` Supersedes It
 
@@ -118,7 +102,8 @@ merklefsd --cas /tmp/cold-cas --scratch /tmp/cold-scratch --sock /tmp/cold.sock 
 
 ### Design Specs & Empirical Reports
 
-- [Architecture & Design Doc](docs/design.md) — Narrow-waist ABI, threat model, and Phase 0–2 roadmap
+- **[High-Level Architecture Guide](docs/architecture.md)** — Visual guide to the 4-layer stack, CoW snapshots, and zero-hydration search
+- [Full Architecture & Design Doc](docs/design.md) — Narrow-waist ABI, threat model, and Phase 0–2 roadmap
 - [Unified Sandbox Storage Stack](docs/sandbox-storage-stack.md) — How CAS, `merklefs`, `ublk`, and microVM runtimes fit together
 - [Phase 0: FUSE Fast Paths Benchmark Plan](docs/benchmark-plan.md) & [Results / `perf` Analysis](docs/phase0-results.md)
 - [Phase 1: Userspace Core Design](docs/phase1-design.md) & [Live XFS / NVMe Benchmark Results](docs/phase1-results.md)

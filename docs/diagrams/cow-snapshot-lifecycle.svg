@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="500" viewBox="0 0 1040 500" role="img" aria-label="merklefs Copy-on-Write Delta Map, 3-Phase Snapshot, Clone, and Live Subtree Swap">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .outer-border { fill: none; stroke: #30363d; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.25; }
+      .card { fill: #1c2128; stroke: #30363d; stroke-width: 1; }
+      .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .sec-label { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.6px; }
+      .card-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .card-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
+      .badge { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff" />
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950" />
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922" />
+    </marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="1038" height="498" rx="14" />
+  <rect class="outer-border" x="1" y="1" width="1038" height="498" rx="14" />
+
+  <text class="title" x="30" y="36">Copy-on-Write Delta Map: Non-Blocking 3-Phase Snapshots &amp; Instant Clones</text>
+  <text class="subtitle" x="30" y="56">Mutations stay isolated in memory + local scratch reflinks so snapshots never stall writers on NVMe fsync</text>
+
+  <!-- LEFT PANEL: 3-Phase SNAPSHOT -->
+  <rect class="panel" x="28" y="74" width="538" height="400" rx="10" stroke="#58a6ff" stroke-opacity="0.5" />
+  <text class="sec-label" x="44" y="96" fill="#58a6ff">3-PHASE NON-BLOCKING SNAPSHOT (100K FILES)</text>
+
+  <!-- Layer Stack -->
+  <rect class="card" x="44" y="110" width="506" height="72" rx="8" />
+  <text class="card-title" x="58" y="131">Live Mount Lookup Precedence (Per-Sandbox)</text>
+  <rect x="58" y="142" width="142" height="28" rx="5" fill="#172b1e" stroke="#3fb950" />
+  <text class="mono" x="129" y="160" text-anchor="middle" fill="#7ee787">1. Active Delta</text>
+  <line x1="202" y1="156" x2="218" y2="156" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr-b)" />
+
+  <rect x="220" y="142" width="142" height="28" rx="5" fill="#2b2111" stroke="#d29922" />
+  <text class="mono" x="291" y="160" text-anchor="middle" fill="#f0b429">2. Frozen Layer</text>
+  <line x1="364" y1="156" x2="380" y2="156" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr-b)" />
+
+  <rect x="382" y="142" width="154" height="28" rx="5" fill="#132236" stroke="#58a6ff" />
+  <text class="mono" x="459" y="160" text-anchor="middle" fill="#79c0ff">3. Immutable Base</text>
+
+  <!-- Phase 1 -->
+  <rect class="card" x="44" y="198" width="506" height="74" rx="8" />
+  <rect x="44" y="198" width="4" height="74" rx="2" fill="#3fb950" />
+  <text class="card-title" x="60" y="219">Phase 1 · Seal  (brief write lock)</text>
+  <rect x="434" y="205" width="104" height="22" rx="11" fill="#172b1e" stroke="#3fb950" />
+  <text class="badge" x="486" y="220" text-anchor="middle" fill="#7ee787">&lt; 0.5 ms pause</text>
+  <text class="card-sub" x="60" y="240">Move Active Delta -&gt; immutable Frozen Layer; reflink dirty scratch fds.</text>
+  <text class="card-sub" x="60" y="257">Release lock immediately — sandbox writers continue uninterrupted.</text>
+
+  <line x1="297" y1="272" x2="297" y2="290" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-g)" />
+
+  <!-- Phase 2 -->
+  <rect class="card" x="44" y="294" width="506" height="74" rx="8" />
+  <rect x="44" y="294" width="4" height="74" rx="2" fill="#d29922" />
+  <text class="card-title" x="60" y="315">Phase 2 · Async Materialize  (zero mount locks)</text>
+  <rect x="418" y="301" width="120" height="22" rx="11" fill="#2b2111" stroke="#d29922" />
+  <text class="badge" x="478" y="316" text-anchor="middle" fill="#f0b429">No writer stall</text>
+  <text class="card-sub" x="60" y="336">Promote changed files to CAS (XFS FICLONE + streaming BLAKE3 + fsync).</text>
+  <text class="card-sub" x="60" y="353">Rebuild only modified Prolly directory shards -&gt; new root_shard_id.</text>
+
+  <line x1="297" y1="368" x2="297" y2="386" stroke="#d29922" stroke-width="1.6" marker-end="url(#arr-a)" />
+
+  <!-- Phase 3 -->
+  <rect class="card" x="44" y="390" width="506" height="68" rx="8" />
+  <rect x="44" y="390" width="4" height="68" rx="2" fill="#58a6ff" />
+  <text class="card-title" x="60" y="411">Phase 3 · Atomic ADVANCE_BASE</text>
+  <rect x="434" y="397" width="104" height="22" rx="11" fill="#132236" stroke="#58a6ff" />
+  <text class="badge" x="486" y="412" text-anchor="middle" fill="#79c0ff">~0.1 ms swap</text>
+  <text class="card-sub" x="60" y="432">Swap base_root -&gt; new root, drop Frozen Layer, preserve live st_ino</text>
+  <text class="card-sub" x="60" y="448">identities, and keep any post-seal Active edits intact.</text>
+
+  <!-- RIGHT TOP PANEL: O(1) Multi-Sandbox CLONE -->
+  <rect class="panel" x="584" y="74" width="428" height="214" rx="10" stroke="#3fb950" stroke-opacity="0.5" />
+  <text class="sec-label" x="600" y="96" fill="#3fb950">INSTANT O(1) MULTI-SANDBOX CLONE</text>
+
+  <!-- Shared base box -->
+  <rect class="card" x="600" y="110" width="396" height="52" rx="7" stroke="#58a6ff" stroke-opacity="0.7" />
+  <text class="card-title" x="614" y="131">1× Shared Root + NVMe CAS + Shard Cache</text>
+  <text class="card-sub" x="614" y="149">Zero file copies · Blobs shared via FUSE_PASSTHROUGH</text>
+
+  <!-- Fan-out arrows -->
+  <line x1="664" y1="162" x2="664" y2="192" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-g)" />
+  <line x1="798" y1="162" x2="798" y2="192" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-g)" />
+  <line x1="932" y1="162" x2="932" y2="192" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-g)" />
+
+  <rect class="card" x="600" y="196" width="124" height="54" rx="7" />
+  <text class="card-title" x="662" y="218" text-anchor="middle">Sandbox 1</text>
+  <text class="card-sub" x="662" y="236" text-anchor="middle">Private Delta Map</text>
+
+  <rect class="card" x="736" y="196" width="124" height="54" rx="7" />
+  <text class="card-title" x="798" y="218" text-anchor="middle">Sandbox 2</text>
+  <text class="card-sub" x="798" y="236" text-anchor="middle">Private Delta Map</text>
+
+  <rect class="card" x="872" y="196" width="124" height="54" rx="7" />
+  <text class="card-title" x="934" y="218" text-anchor="middle">Sandbox 50</text>
+  <text class="card-sub" x="934" y="236" text-anchor="middle">Private Delta Map</text>
+
+  <text class="mono" x="798" y="274" text-anchor="middle" fill="#7ee787">~17 ms / mount · &lt; 1 MiB daemon RAM per sandbox</text>
+
+  <!-- RIGHT BOTTOM PANEL: Live Atomic SWAP_SUBTREE -->
+  <rect class="panel" x="584" y="304" width="428" height="170" rx="10" stroke="#d29922" stroke-opacity="0.5" />
+  <text class="sec-label" x="600" y="326" fill="#e3b341">LIVE ATOMIC SWAP_SUBTREE (ZERO COPY)</text>
+
+  <rect class="card" x="600" y="340" width="166" height="72" rx="7" />
+  <text class="card-title" x="614" y="361">Live Sandbox Tree</text>
+  <text class="mono" x="614" y="381">├─ src/  (untouched)</text>
+  <text class="mono" x="614" y="399" fill="#f0b429">└─ vendor/ -&gt; v1</text>
+
+  <line x1="770" y1="376" x2="824" y2="376" stroke="#d29922" stroke-width="1.8" marker-end="url(#arr-a)" />
+  <text class="badge" x="797" y="368" text-anchor="middle" fill="#f0b429">O(1)</text>
+  <text class="badge" x="797" y="392" text-anchor="middle" fill="#8b949e">rebind</text>
+
+  <rect class="card" x="828" y="340" width="168" height="72" rx="7" stroke="#3fb950" stroke-opacity="0.7" />
+  <text class="card-title" x="842" y="361">After swap-subtree</text>
+  <text class="mono" x="842" y="381">├─ src/  (untouched)</text>
+  <text class="mono" x="842" y="399" fill="#7ee787">└─ vendor/ -&gt; v2</text>
+
+  <text class="card-sub" x="600" y="434">Atomically rebinds a directory inode to a new Merkle shard</text>
+  <text class="card-sub" x="600" y="451">and invalidates its dentry — instant zero-copy upgrades.</text>
+</svg>

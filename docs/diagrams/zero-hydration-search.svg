@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="460" viewBox="0 0 1040 460" role="img" aria-label="Zero-Hydration Trigram Search vs Naive POSIX Grep">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .outer-border { fill: none; stroke: #30363d; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke-width: 1.25; }
+      .card { fill: #1c2128; stroke: #30363d; stroke-width: 1; }
+      .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .sec-label { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.6px; }
+      .card-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .card-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
+      .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#f85149" />
+    </marker>
+    <marker id="arr-purp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7" />
+    </marker>
+    <marker id="arr-grn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950" />
+    </marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="1038" height="458" rx="14" />
+  <rect class="outer-border" x="1" y="1" width="1038" height="458" rx="14" />
+
+  <text class="title" x="30" y="36">Zero-Hydration Code Search on a Cold Lazy Filesystem</text>
+  <text class="subtitle" x="30" y="56">Why stock POSIX grep triggers mass downloads on lazy mounts — and how merklefs narrows to candidate files first</text>
+
+  <!-- TOP BAND: Naive POSIX grep -->
+  <rect class="panel" x="28" y="76" width="984" height="106" rx="10" stroke="#f85149" stroke-opacity="0.55" />
+  <text class="sec-label" x="44" y="98" fill="#ff7b72">NAIVE POSIX GREP / RIPGREP ON A COLD LAZY MOUNT</text>
+
+  <rect class="card" x="44" y="110" width="188" height="56" rx="7" />
+  <text class="card-title" x="58" y="132">grep -rn "needle"</text>
+  <text class="card-sub" x="58" y="150">Walks entire directory tree</text>
+
+  <line x1="234" y1="138" x2="266" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+
+  <rect class="card" x="270" y="110" width="232" height="56" rx="7" />
+  <text class="card-title" x="284" y="132">open() + read() Every File</text>
+  <text class="card-sub" x="284" y="150">100,000 files opened sequentially</text>
+
+  <line x1="504" y1="138" x2="536" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+
+  <rect class="card" x="540" y="110" width="238" height="56" rx="7" stroke="#f85149" stroke-opacity="0.6" />
+  <text class="card-title" x="554" y="132" fill="#ff7b72">Hydration Storm</text>
+  <text class="card-sub" x="554" y="150">Downloads 10,000+ untouched blobs</text>
+
+  <line x1="780" y1="138" x2="812" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+
+  <rect x="816" y="110" width="180" height="56" rx="7" fill="#2d1619" stroke="#f85149" />
+  <text class="badge" x="906" y="134" text-anchor="middle" fill="#ff7b72">Seconds + GiB wasted</text>
+  <text class="card-sub" x="906" y="152" text-anchor="middle">Just to find 5 matches</text>
+
+  <!-- BOTTOM BAND: merklefs Zero-Hydration Search -->
+  <rect class="panel" x="28" y="202" width="984" height="232" rx="10" stroke="#a371f7" stroke-opacity="0.55" />
+  <text class="sec-label" x="44" y="224" fill="#d2a8ff">MERKLEFS NATIVE TRIGRAM SEARCH (merklefs candidates &amp; merklefs grep)</text>
+
+  <!-- Step 1: Query Planner -->
+  <rect class="card" x="44" y="242" width="194" height="92" rx="8" />
+  <rect x="44" y="242" width="4" height="92" rx="2" fill="#a371f7" />
+  <text class="card-title" x="58" y="264">1. Query Planner</text>
+  <text class="card-sub" x="58" y="284">Regex / literal -&gt; sound</text>
+  <text class="card-sub" x="58" y="300">trigram boolean plan</text>
+  <text class="card-sub" x="58" y="316">(Unicode -i &amp; CRLF safe)</text>
+
+  <line x1="240" y1="288" x2="264" y2="288" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+
+  <!-- Step 2: Verified Trigram Index -->
+  <rect class="card" x="268" y="242" width="218" height="92" rx="8" />
+  <rect x="268" y="242" width="4" height="92" rx="2" fill="#58a6ff" />
+  <text class="card-title" x="282" y="264">2. Trigram Index</text>
+  <text class="card-sub" x="282" y="284">Intersect delta-varint lists</text>
+  <text class="card-sub" x="282" y="300">DocTable verified vs. tree</text>
+  <text class="mono" x="282" y="319" fill="#7ee787">0 file blobs fetched</text>
+
+  <line x1="488" y1="288" x2="512" y2="288" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+
+  <!-- Step 3: Lock-Free Delta Overlay -->
+  <rect class="card" x="516" y="242" width="228" height="92" rx="8" />
+  <rect x="516" y="242" width="4" height="92" rx="2" fill="#d29922" />
+  <text class="card-title" x="530" y="264">3. Lock-Free Overlay</text>
+  <text class="card-sub" x="530" y="284">Applies live edits, unlinks,</text>
+  <text class="card-sub" x="530" y="300">renames, swaps &amp; post-</text>
+  <text class="card-sub" x="530" y="316">SNAPSHOT Merkle diffs</text>
+
+  <!-- Split to two outputs -->
+  <line x1="746" y1="268" x2="778" y2="268" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-grn)" />
+  <line x1="746" y1="312" x2="778" y2="356" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+
+  <!-- Output A: merklefs candidates -->
+  <rect x="782" y="236" width="214" height="68" rx="8" fill="#14261c" stroke="#3fb950" />
+  <text class="card-title" x="796" y="257" fill="#7ee787">merklefs candidates</text>
+  <text class="card-sub" x="796" y="275">Returns exact candidate paths</text>
+  <text class="mono" x="796" y="292" fill="#7ee787">0 blobs · &lt; 1 ms warm</text>
+
+  <!-- Output B: merklefs grep -->
+  <rect x="782" y="320" width="214" height="94" rx="8" fill="#1f182e" stroke="#a371f7" />
+  <text class="card-title" x="796" y="341" fill="#d2a8ff">merklefs grep</text>
+  <text class="card-sub" x="796" y="359">Hydrates ONLY candidates,</text>
+  <text class="card-sub" x="796" y="375">scans dirty files &amp; verifies regex</text>
+  <text class="mono" x="796" y="395" fill="#d2a8ff">5 blobs fetched · &lt; 1 ms warm</text>
+
+  <!-- Bottom note inside merklefs band -->
+  <rect class="card" x="44" y="352" width="700" height="62" rx="7" />
+  <text class="card-title" x="58" y="374">Zero-Trust Integrity &amp; Large-File Safety</text>
+  <text class="card-sub" x="58" y="393">• Remote indexes are read-only and verified 1:1 against Merkle tree metadata before pruning any file.</text>
+  <text class="card-sub" x="58" y="408">• Binary files (NUL in first 8 KiB) are skipped; oversized text files fall back safely (no false negatives).</text>
+</svg>
