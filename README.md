@@ -1,9 +1,6 @@
 # `merklefs`: A Shard-Addressed Merkle Virtual Filesystem
 
 [![CI](https://github.com/kittskevin/merklefs/actions/workflows/ci.yml/badge.svg)](https://github.com/kittskevin/merklefs/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-12%20crates%20%7C%2030%20tests-orange.svg)](#9-design-docs--repository-layout)
-[![Linux 6.14+](https://img.shields.io/badge/Linux-6.14%2B%20FUSE%20io__uring%20%2B%20Passthrough-brightgreen.svg)](#6-empirical-results-linux-618)
 
 **`merklefs`** is a user-mode virtual filesystem that mounts immutable, content-addressed directory trees on demand over modern Linux FUSE (`io_uring` and `FUSE_PASSTHROUGH`), isolates writes in a copy-on-write delta map for instant snapshots and clones, and includes native trigram code search that skips untouched files completely.
 
