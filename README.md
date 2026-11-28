@@ -5,7 +5,9 @@
 [![Rust](https://img.shields.io/badge/rust-12%20crates%20%7C%2030%20tests-orange.svg)](#deep-dive-docs--repository-layout)
 [![Linux 6.14+](https://img.shields.io/badge/Linux-6.14%2B%20FUSE%20io__uring%20%2B%20Passthrough-brightgreen.svg)](#headline-benchmarks-linux-618)
 
-Ephemeral AI coding sandboxes waste seconds to minutes checking out huge monorepos—and a single `grep` on a lazy virtual filesystem forces thousands of remote file downloads. **`merklefs`** is a Rust virtual filesystem that mounts immutable, content-addressed directory trees on demand over modern Linux FUSE (`io_uring` and `FUSE_PASSTHROUGH`), isolates writes in a copy-on-write delta map for instant snapshots and clones, and includes native trigram code search that skips untouched files completely.
+**`merklefs`** is a user-mode virtual filesystem that mounts immutable, content-addressed directory trees on demand over modern Linux FUSE (`io_uring` and `FUSE_PASSTHROUGH`), isolates writes in a copy-on-write delta map for instant snapshots and clones, and includes native trigram code search that skips untouched files completely.
+
+Written in Rust across 12 modular crates, it eliminates multi-minute checkouts and cold-`grep` download storms for ephemeral AI coding sandboxes, CI runners, and large monorepos.
 
 - **95.7% Native XFS read speed** (`763k` 4K IOPS, `11.4 GiB/s` direct reads) in userspace—no kernel module required.
 - **0.24–0.34 ms writer pause** to snapshot a 100K-file workspace with durable NVMe `fsync`; **50 simultaneous clones** mount in `17.2 ms` each at `~774 KiB` RAM per sandbox.
