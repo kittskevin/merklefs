@@ -66,7 +66,7 @@ flowchart TB
 
 ## Evolution from `ProjGit` → Why `merklefs` Supersedes It
 
-`merklefs` builds directly on lessons learned from an earlier Git-coupled virtual filesystem (`ProjGit`), rethinking monorepo virtualization for Linux 6.14+ kernels and multi-tenant AI agent fleets:
+`merklefs` builds directly on lessons learned from an earlier Git-coupled virtual filesystem ([`ProjGit`](https://github.com/kittskevin/projgit)), rethinking monorepo virtualization for Linux 6.14+ kernels and multi-tenant AI agent fleets:
 
 | Dimension | `ProjGit` (Prior Gen) | `merklefs` (This Repo) |
 |---|---|---|
