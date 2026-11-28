@@ -1,113 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="460" viewBox="0 0 1040 460" role="img" aria-label="Zero-Hydration Trigram Search vs Naive POSIX Grep">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="340" viewBox="0 0 900 340" role="img" aria-label="Zero-Hydration Trigram Search vs Naive POSIX Grep">
   <defs>
     <style>
       .bg { fill: #0d1117; }
-      .outer-border { fill: none; stroke: #30363d; stroke-width: 1.5; }
-      .panel { fill: #161b22; stroke-width: 1.25; }
-      .card { fill: #1c2128; stroke: #30363d; stroke-width: 1; }
-      .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .sec-label { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.6px; }
-      .card-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .card-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
-      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
-      .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .sub-bg { fill: #161b22; stroke: #30363d; stroke-width: 1.2; }
+      .sub-title { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .node { fill: #1f242c; stroke: #484f58; stroke-width: 1.3; }
+      .node-red { fill: #29181b; stroke: #f85149; stroke-width: 1.3; }
+      .node-blue { fill: #162030; stroke: #388bfd; stroke-width: 1.3; }
+      .node-green { fill: #15241c; stroke: #3fb950; stroke-width: 1.3; }
+      .node-purple { fill: #201a2e; stroke: #8957e5; stroke-width: 1.3; }
+      .node-amber { fill: #261f14; stroke: #d29922; stroke-width: 1.3; }
+      .label { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .sublabel { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .edge { fill: none; stroke: #6e7681; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
     </style>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#f85149" />
-    </marker>
-    <marker id="arr-purp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7" />
-    </marker>
-    <marker id="arr-grn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950" />
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681" />
     </marker>
   </defs>
 
-  <rect class="bg" x="1" y="1" width="1038" height="458" rx="14" />
-  <rect class="outer-border" x="1" y="1" width="1038" height="458" rx="14" />
+  <rect class="bg" width="900" height="340" rx="10" />
 
-  <text class="title" x="30" y="36">Zero-Hydration Code Search on a Cold Lazy Filesystem</text>
-  <text class="subtitle" x="30" y="56">Why stock POSIX grep triggers mass downloads on lazy mounts — and how merklefs narrows to candidate files first</text>
+  <!-- Top Subgraph: Naive POSIX grep -->
+  <rect class="sub-bg" x="28" y="22" width="844" height="106" rx="8" />
+  <text class="sub-title" x="44" y="43">Naive POSIX grep on a Cold Lazy Mount</text>
 
-  <!-- TOP BAND: Naive POSIX grep -->
-  <rect class="panel" x="28" y="76" width="984" height="106" rx="10" stroke="#f85149" stroke-opacity="0.55" />
-  <text class="sec-label" x="44" y="98" fill="#ff7b72">NAIVE POSIX GREP / RIPGREP ON A COLD LAZY MOUNT</text>
+  <rect class="node" x="50" y="58" width="166" height="50" rx="6" />
+  <text class="label" x="133" y="79" text-anchor="middle">grep -rn "needle"</text>
+  <text class="sublabel" x="133" y="96" text-anchor="middle">Walks entire tree</text>
 
-  <rect class="card" x="44" y="110" width="188" height="56" rx="7" />
-  <text class="card-title" x="58" y="132">grep -rn "needle"</text>
-  <text class="card-sub" x="58" y="150">Walks entire directory tree</text>
+  <path class="edge" d="M 216 83 L 252 83" marker-end="url(#arrow)" />
 
-  <line x1="234" y1="138" x2="266" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+  <rect class="node" x="254" y="58" width="180" height="50" rx="6" />
+  <text class="label" x="344" y="79" text-anchor="middle">open() + read() All</text>
+  <text class="sublabel" x="344" y="96" text-anchor="middle">100K files touched</text>
 
-  <rect class="card" x="270" y="110" width="232" height="56" rx="7" />
-  <text class="card-title" x="284" y="132">open() + read() Every File</text>
-  <text class="card-sub" x="284" y="150">100,000 files opened sequentially</text>
+  <path class="edge" d="M 434 83 L 470 83" marker-end="url(#arrow)" />
 
-  <line x1="504" y1="138" x2="536" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+  <rect class="node-red" x="472" y="58" width="180" height="50" rx="6" />
+  <text class="label" x="562" y="79" text-anchor="middle">Hydration Storm</text>
+  <text class="sublabel" x="562" y="96" text-anchor="middle">10,000+ blobs fetched</text>
 
-  <rect class="card" x="540" y="110" width="238" height="56" rx="7" stroke="#f85149" stroke-opacity="0.6" />
-  <text class="card-title" x="554" y="132" fill="#ff7b72">Hydration Storm</text>
-  <text class="card-sub" x="554" y="150">Downloads 10,000+ untouched blobs</text>
+  <path class="edge" d="M 652 83 L 688 83" marker-end="url(#arrow)" />
 
-  <line x1="780" y1="138" x2="812" y2="138" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red)" />
+  <rect class="node-red" x="690" y="58" width="160" height="50" rx="6" />
+  <text class="label" x="770" y="79" text-anchor="middle">5 Matches Found</text>
+  <text class="sublabel" x="770" y="96" text-anchor="middle">Seconds + GiB wasted</text>
 
-  <rect x="816" y="110" width="180" height="56" rx="7" fill="#2d1619" stroke="#f85149" />
-  <text class="badge" x="906" y="134" text-anchor="middle" fill="#ff7b72">Seconds + GiB wasted</text>
-  <text class="card-sub" x="906" y="152" text-anchor="middle">Just to find 5 matches</text>
+  <!-- Bottom Subgraph: merklefs Native Trigram Search -->
+  <rect class="sub-bg" x="28" y="146" width="844" height="172" rx="8" />
+  <text class="sub-title" x="44" y="167">merklefs Native Trigram Search</text>
 
-  <!-- BOTTOM BAND: merklefs Zero-Hydration Search -->
-  <rect class="panel" x="28" y="202" width="984" height="232" rx="10" stroke="#a371f7" stroke-opacity="0.55" />
-  <text class="sec-label" x="44" y="224" fill="#d2a8ff">MERKLEFS NATIVE TRIGRAM SEARCH (merklefs candidates &amp; merklefs grep)</text>
+  <rect class="node-purple" x="50" y="212" width="164" height="56" rx="6" />
+  <text class="label" x="132" y="236" text-anchor="middle">1. Query Planner</text>
+  <text class="sublabel" x="132" y="254" text-anchor="middle">Regex -&gt; trigram plan</text>
 
-  <!-- Step 1: Query Planner -->
-  <rect class="card" x="44" y="242" width="194" height="92" rx="8" />
-  <rect x="44" y="242" width="4" height="92" rx="2" fill="#a371f7" />
-  <text class="card-title" x="58" y="264">1. Query Planner</text>
-  <text class="card-sub" x="58" y="284">Regex / literal -&gt; sound</text>
-  <text class="card-sub" x="58" y="300">trigram boolean plan</text>
-  <text class="card-sub" x="58" y="316">(Unicode -i &amp; CRLF safe)</text>
+  <path class="edge" d="M 214 240 L 246 240" marker-end="url(#arrow)" />
 
-  <line x1="240" y1="288" x2="264" y2="288" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+  <rect class="node-blue" x="248" y="212" width="178" height="56" rx="6" />
+  <text class="label" x="337" y="236" text-anchor="middle">2. Trigram Index</text>
+  <text class="sublabel" x="337" y="254" text-anchor="middle">Verified vs. tree (0 blobs)</text>
 
-  <!-- Step 2: Verified Trigram Index -->
-  <rect class="card" x="268" y="242" width="218" height="92" rx="8" />
-  <rect x="268" y="242" width="4" height="92" rx="2" fill="#58a6ff" />
-  <text class="card-title" x="282" y="264">2. Trigram Index</text>
-  <text class="card-sub" x="282" y="284">Intersect delta-varint lists</text>
-  <text class="card-sub" x="282" y="300">DocTable verified vs. tree</text>
-  <text class="mono" x="282" y="319" fill="#7ee787">0 file blobs fetched</text>
+  <path class="edge" d="M 426 240 L 458 240" marker-end="url(#arrow)" />
 
-  <line x1="488" y1="288" x2="512" y2="288" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+  <rect class="node-amber" x="460" y="212" width="178" height="56" rx="6" />
+  <text class="label" x="549" y="236" text-anchor="middle">3. Live Delta Overlay</text>
+  <text class="sublabel" x="549" y="254" text-anchor="middle">Edits, swaps &amp; Merkle diff</text>
 
-  <!-- Step 3: Lock-Free Delta Overlay -->
-  <rect class="card" x="516" y="242" width="228" height="92" rx="8" />
-  <rect x="516" y="242" width="4" height="92" rx="2" fill="#d29922" />
-  <text class="card-title" x="530" y="264">3. Lock-Free Overlay</text>
-  <text class="card-sub" x="530" y="284">Applies live edits, unlinks,</text>
-  <text class="card-sub" x="530" y="300">renames, swaps &amp; post-</text>
-  <text class="card-sub" x="530" y="316">SNAPSHOT Merkle diffs</text>
+  <!-- Curved Mermaid-style split arrows -->
+  <path class="edge" d="M 638 228 C 660 228, 658 206, 680 206" marker-end="url(#arrow)" />
+  <path class="edge" d="M 638 252 C 660 252, 658 274, 680 274" marker-end="url(#arrow)" />
 
-  <!-- Split to two outputs -->
-  <line x1="746" y1="268" x2="778" y2="268" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-grn)" />
-  <line x1="746" y1="312" x2="778" y2="356" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-purp)" />
+  <rect class="node-green" x="682" y="180" width="168" height="52" rx="6" />
+  <text class="label" x="766" y="202" text-anchor="middle">merklefs candidates</text>
+  <text class="sublabel" x="766" y="220" text-anchor="middle">0 blobs · &lt; 1 ms warm</text>
 
-  <!-- Output A: merklefs candidates -->
-  <rect x="782" y="236" width="214" height="68" rx="8" fill="#14261c" stroke="#3fb950" />
-  <text class="card-title" x="796" y="257" fill="#7ee787">merklefs candidates</text>
-  <text class="card-sub" x="796" y="275">Returns exact candidate paths</text>
-  <text class="mono" x="796" y="292" fill="#7ee787">0 blobs · &lt; 1 ms warm</text>
-
-  <!-- Output B: merklefs grep -->
-  <rect x="782" y="320" width="214" height="94" rx="8" fill="#1f182e" stroke="#a371f7" />
-  <text class="card-title" x="796" y="341" fill="#d2a8ff">merklefs grep</text>
-  <text class="card-sub" x="796" y="359">Hydrates ONLY candidates,</text>
-  <text class="card-sub" x="796" y="375">scans dirty files &amp; verifies regex</text>
-  <text class="mono" x="796" y="395" fill="#d2a8ff">5 blobs fetched · &lt; 1 ms warm</text>
-
-  <!-- Bottom note inside merklefs band -->
-  <rect class="card" x="44" y="352" width="700" height="62" rx="7" />
-  <text class="card-title" x="58" y="374">Zero-Trust Integrity &amp; Large-File Safety</text>
-  <text class="card-sub" x="58" y="393">• Remote indexes are read-only and verified 1:1 against Merkle tree metadata before pruning any file.</text>
-  <text class="card-sub" x="58" y="408">• Binary files (NUL in first 8 KiB) are skipped; oversized text files fall back safely (no false negatives).</text>
+  <rect class="node-purple" x="682" y="248" width="168" height="52" rx="6" />
+  <text class="label" x="766" y="270" text-anchor="middle">merklefs grep</text>
+  <text class="sublabel" x="766" y="288" text-anchor="middle">5 blobs · &lt; 1 ms warm</text>
 </svg>
+

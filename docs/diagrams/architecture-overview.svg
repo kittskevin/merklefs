@@ -1,153 +1,116 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="650" viewBox="0 0 1040 650" role="img" aria-label="merklefs High-Level System Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="580" viewBox="0 0 900 580" role="img" aria-label="merklefs High-Level Architecture">
   <defs>
     <style>
       .bg { fill: #0d1117; }
-      .outer-border { fill: none; stroke: #30363d; stroke-width: 1.5; }
-      .panel { fill: #161b22; stroke-width: 1.25; }
-      .card { fill: #1c2128; stroke: #30363d; stroke-width: 1; }
-      .card-dash { fill: #161b22; stroke: #484f58; stroke-width: 1; stroke-dasharray: 5 4; }
-      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .sec-label { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.6px; }
-      .card-title { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .card-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
-      .card-bullet { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #c9d1d9; }
-      .edge-label { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
-      .pill-text { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #f0b429; }
+      .sub-bg { fill: #161b22; stroke: #30363d; stroke-width: 1.2; }
+      .sub-title { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .node { fill: #1f242c; stroke: #484f58; stroke-width: 1.3; }
+      .node-blue { fill: #162030; stroke: #388bfd; stroke-width: 1.3; }
+      .node-green { fill: #15241c; stroke: #3fb950; stroke-width: 1.3; }
+      .node-purple { fill: #201a2e; stroke: #8957e5; stroke-width: 1.3; }
+      .node-amber { fill: #261f14; stroke: #d29922; stroke-width: 1.3; }
+      .node-dash { fill: #161b22; stroke: #484f58; stroke-width: 1.2; stroke-dasharray: 5 4; }
+      .label { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .sublabel { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .edge { fill: none; stroke: #6e7681; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-label-bg { fill: #0d1117; }
+      .edge-label { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
     </style>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff" />
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922" />
-    </marker>
-    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950" />
-    </marker>
-    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7" />
-    </marker>
-    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8b949e" />
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681" />
     </marker>
   </defs>
 
-  <!-- Canvas -->
-  <rect class="bg" x="1" y="1" width="1038" height="648" rx="14" />
-  <rect class="outer-border" x="1" y="1" width="1038" height="648" rx="14" />
+  <rect class="bg" width="900" height="580" rx="10" />
 
-  <!-- Header -->
-  <text class="title" x="30" y="36">merklefs — High-Level System Architecture</text>
-  <text class="subtitle" x="30" y="56">Format-agnostic Merkle narrow waist · VM-safe binary CAS RPC · Linux 6.14+ FUSE fast path · Zero-hydration code search</text>
+  <!-- Subgraph 1: Format Adapters -->
+  <rect class="sub-bg" x="32" y="24" width="836" height="96" rx="8" />
+  <text class="sub-title" x="48" y="45">Format Adapters (Userspace)</text>
 
-  <!-- TIER 1: Format Adapters -->
-  <rect class="panel" x="28" y="74" width="984" height="92" rx="10" stroke="#d29922" stroke-opacity="0.55" />
-  <text class="sec-label" x="44" y="95" fill="#e3b341">1. FORMAT ADAPTERS (USERSPACE, ZERO WORKING-TREE CHECKOUT)</text>
+  <rect class="node-amber" x="56" y="58" width="244" height="48" rx="6" />
+  <text class="label" x="178" y="79" text-anchor="middle">merklefs-git</text>
+  <text class="sublabel" x="178" y="96" text-anchor="middle">Bare Git packfiles (zero checkout)</text>
 
-  <rect class="card" x="44" y="106" width="308" height="48" rx="7" />
-  <text class="card-title" x="58" y="126">Bare Git Adapter (merklefs-git)</text>
-  <text class="card-sub" x="58" y="143">Direct packfiles · SHA-1 verified · Incremental</text>
+  <rect class="node" x="328" y="58" width="244" height="48" rx="6" />
+  <text class="label" x="450" y="79" text-anchor="middle">ingest-dir</text>
+  <text class="sublabel" x="450" y="96" text-anchor="middle">Local directory tree</text>
 
-  <rect class="card" x="368" y="106" width="304" height="48" rx="7" />
-  <text class="card-title" x="382" y="126">Local Directory Ingester (ingest-dir)</text>
-  <text class="card-sub" x="382" y="143">Local files -&gt; Merkle shards &amp; CAS blobs</text>
+  <rect class="node-dash" x="600" y="58" width="244" height="48" rx="6" />
+  <text class="label" x="722" y="79" text-anchor="middle" fill="#8b949e">Future Adapters</text>
+  <text class="sublabel" x="722" y="96" text-anchor="middle">OCI layers · Artifacts</text>
 
-  <rect class="card-dash" x="688" y="106" width="308" height="48" rx="7" />
-  <text class="card-title" x="702" y="126" fill="#8b949e">Future Format Adapters</text>
-  <text class="card-sub" x="702" y="143">OCI layers · Artifact manifests (same ABI)</text>
+  <!-- Edges: Adapters -> CAS -->
+  <path class="edge" d="M 178 106 C 178 134, 410 130, 425 162" marker-end="url(#arrow)" />
+  <path class="edge" d="M 450 106 L 450 162" marker-end="url(#arrow)" />
+  <path class="edge" d="M 722 106 C 722 134, 490 130, 475 162" marker-end="url(#arrow)" />
 
-  <!-- Arrow Tier 1 -> Tier 2 -->
-  <line x1="520" y1="166" x2="520" y2="195" stroke="#d29922" stroke-width="1.8" marker-end="url(#arr-amber)" />
-  <text class="edge-label" x="532" y="185">Canonical immutable trees + content blobs</text>
+  <!-- Subgraph 2: Shared CAS -->
+  <rect class="sub-bg" x="116" y="164" width="668" height="92" rx="8" />
+  <text class="sub-title" x="132" y="185">Content-Addressed Storage (BLAKE3 · Shared NVMe)</text>
 
-  <!-- TIER 2: Content-Addressed Storage Layer -->
-  <rect class="panel" x="28" y="198" width="984" height="106" rx="10" stroke="#58a6ff" stroke-opacity="0.55" />
-  <text class="sec-label" x="44" y="219" fill="#58a6ff">2. FROZEN CONTENT-ADDRESSED STORAGE LAYER (BLAKE3 · SHARED NVMe CAS)</text>
+  <rect class="node-blue" x="138" y="198" width="144" height="44" rx="6" />
+  <text class="label" x="210" y="217" text-anchor="middle">DirShards</text>
+  <text class="sublabel" x="210" y="233" text-anchor="middle">Prolly tree + inline</text>
 
-  <rect class="card" x="44" y="230" width="226" height="60" rx="7" />
-  <text class="card-title" x="58" y="250">Directory Shards</text>
-  <text class="card-sub" x="58" y="267">Sorted Prolly tree nodes</text>
-  <text class="card-sub" x="58" y="282">Files &lt;= 4 KiB stored inline</text>
+  <rect class="node-blue" x="298" y="198" width="144" height="44" rx="6" />
+  <text class="label" x="370" y="217" text-anchor="middle">ExtentShards</text>
+  <text class="sublabel" x="370" y="233" text-anchor="middle">4 MiB chunks</text>
 
-  <rect class="card" x="286" y="230" width="226" height="60" rx="7" />
-  <text class="card-title" x="300" y="250">Extent Shards</text>
-  <text class="card-sub" x="300" y="267">Large files (&gt; 16 MiB)</text>
-  <text class="card-sub" x="300" y="282">4 MiB chunks + sparse holes</text>
+  <rect class="node-blue" x="458" y="198" width="144" height="44" rx="6" />
+  <text class="label" x="530" y="217" text-anchor="middle">Blobs</text>
+  <text class="sublabel" x="530" y="233" text-anchor="middle">Immutable files</text>
 
-  <rect class="card" x="528" y="230" width="226" height="60" rx="7" />
-  <text class="card-title" x="542" y="250">Content Blobs</text>
-  <text class="card-sub" x="542" y="267">Immutable 0444 CAS files</text>
-  <text class="card-sub" x="542" y="282">Shared 1× across all mounts</text>
+  <rect class="node-purple" x="618" y="198" width="144" height="44" rx="6" />
+  <text class="label" x="690" y="217" text-anchor="middle">Trigram Index</text>
+  <text class="sublabel" x="690" y="233" text-anchor="middle">Keyed by root hash</text>
 
-  <rect class="card" x="770" y="230" width="226" height="60" rx="7" />
-  <text class="card-title" x="784" y="250" fill="#d2a8ff">Sidecar Trigram Index</text>
-  <text class="card-sub" x="784" y="267">Keyed by DirShard root hash</text>
-  <text class="card-sub" x="784" y="282">Verified vs. tree metadata</text>
+  <!-- Edge: CAS <-> CASD -->
+  <path class="edge" d="M 450 256 L 450 296" marker-start="url(#arrow)" marker-end="url(#arrow)" />
 
-  <!-- TRUST BOUNDARY (CAS RPC) -->
-  <line x1="28" y1="342" x2="262" y2="342" stroke="#d29922" stroke-width="1.2" stroke-dasharray="6 5" stroke-opacity="0.7" />
-  <line x1="778" y1="342" x2="1012" y2="342" stroke="#d29922" stroke-width="1.2" stroke-dasharray="6 5" stroke-opacity="0.7" />
+  <!-- Node: Remote Storage Server -->
+  <rect class="node-amber" x="250" y="298" width="400" height="46" rx="6" />
+  <text class="label" x="450" y="318" text-anchor="middle">merklefs-casd (Remote CAS RPC)</text>
+  <text class="sublabel" x="450" y="335" text-anchor="middle">Unix · TCP · AF_VSOCK — lazy fetch &amp; delta push</text>
 
-  <rect x="264" y="324" width="512" height="36" rx="18" fill="#1b1811" stroke="#d29922" stroke-width="1.3" />
-  <text class="pill-text" x="520" y="346" text-anchor="middle">VM / Cross-Host Boundary · merklefs-casd (Unix · TCP · AF_VSOCK)</text>
+  <!-- Edge: CASD <-> Sandbox Daemon -->
+  <path class="edge" d="M 450 344 L 450 384" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+  <rect class="edge-label-bg" x="358" y="355" width="184" height="18" rx="3" />
+  <text class="edge-label" x="450" y="368" text-anchor="middle">VM / cross-host trust boundary</text>
 
-  <!-- Left Down Arrow: Lazy Fetch -->
-  <line x1="76" y1="304" x2="76" y2="375" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arr-blue)" />
-  <rect x="84" y="320" width="166" height="40" rx="4" fill="#0d1117" />
-  <text class="edge-label" x="90" y="336" fill="#79c0ff">Lazy shard, blob &amp;</text>
-  <text class="edge-label" x="90" y="353" fill="#79c0ff">trigram index fetch</text>
+  <!-- Subgraph 3: Sandbox Runtime -->
+  <rect class="sub-bg" x="32" y="386" width="836" height="96" rx="8" />
+  <text class="sub-title" x="48" y="407">Per-Sandbox FUSE Daemon (merklefsd)</text>
 
-  <!-- Right Up Arrow: Delta Push -->
-  <line x1="964" y1="378" x2="964" y2="308" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-green)" />
-  <rect x="790" y="320" width="166" height="40" rx="4" fill="#0d1117" />
-  <text class="edge-label" x="950" y="336" text-anchor="end" fill="#7ee787">Closure-checked</text>
-  <text class="edge-label" x="950" y="353" text-anchor="end" fill="#7ee787">delta snapshot push</text>
+  <rect class="node-green" x="56" y="420" width="244" height="48" rx="6" />
+  <text class="label" x="178" y="441" text-anchor="middle">Linux FUSE Fast Path</text>
+  <text class="sublabel" x="178" y="458" text-anchor="middle">io_uring + selective passthrough</text>
 
-  <!-- TIER 3: Sandbox Runtime Daemon (merklefsd) -->
-  <rect class="panel" x="28" y="380" width="984" height="162" rx="10" stroke="#3fb950" stroke-opacity="0.55" />
-  <text class="sec-label" x="44" y="401" fill="#3fb950">3. SANDBOX RUNTIME DAEMON (merklefsd · SHARED SHARD CACHE · &lt; 1 MiB RAM / SANDBOX)</text>
+  <rect class="node-blue" x="328" y="420" width="244" height="48" rx="6" />
+  <text class="label" x="450" y="441" text-anchor="middle">CoW Delta Map</text>
+  <text class="sublabel" x="450" y="458" text-anchor="middle">Snapshots · Clones · Subtree swaps</text>
 
-  <!-- Column 1: FUSE Fast Path -->
-  <rect class="card" x="44" y="414" width="302" height="114" rx="8" />
-  <rect x="44" y="414" width="4" height="114" rx="2" fill="#3fb950" />
-  <text class="card-title" x="60" y="437">Linux 6.14+ FUSE Fast Path</text>
-  <text class="card-bullet" x="60" y="460">• FUSE-over-io_uring metadata rings</text>
-  <text class="card-bullet" x="60" y="481">• Selective FUSE_PASSTHROUGH reads</text>
-  <text class="card-bullet" x="60" y="502">• Off-ring async fault pool (miss isolation)</text>
+  <rect class="node-purple" x="600" y="420" width="244" height="48" rx="6" />
+  <text class="label" x="722" y="441" text-anchor="middle">Trigram Search Engine</text>
+  <text class="sublabel" x="722" y="458" text-anchor="middle">Zero-hydration grep &amp; candidates</text>
 
-  <!-- Column 2: CoW Delta Map -->
-  <rect class="card" x="369" y="414" width="302" height="114" rx="8" />
-  <rect x="369" y="414" width="4" height="114" rx="2" fill="#58a6ff" />
-  <text class="card-title" x="385" y="437">Per-Sandbox CoW Delta Map</text>
-  <text class="card-bullet" x="385" y="460">• XFS / btrfs FICLONE zero-copy CoW</text>
-  <text class="card-bullet" x="385" y="481">• 3-phase SNAPSHOT (&lt; 0.5 ms pause)</text>
-  <text class="card-bullet" x="385" y="502">• Instant CLONE &amp; live SWAP_SUBTREE</text>
+  <!-- Internal links -->
+  <path class="edge" d="M 300 444 L 326 444" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+  <path class="edge" d="M 572 444 L 598 444" marker-start="url(#arrow)" marker-end="url(#arrow)" />
 
-  <!-- Column 3: Zero-Hydration Search -->
-  <rect class="card" x="694" y="414" width="302" height="114" rx="8" />
-  <rect x="694" y="414" width="4" height="114" rx="2" fill="#a371f7" />
-  <text class="card-title" x="710" y="437">Zero-Hydration Search Engine</text>
-  <text class="card-bullet" x="710" y="460">• Sound regex -&gt; trigram query planner</text>
-  <text class="card-bullet" x="710" y="481">• Lock-free overlay of live dirty edits</text>
-  <text class="card-bullet" x="710" y="502">• Post-SNAPSHOT Merkle-diff reuse</text>
+  <!-- Edges: Sandbox Daemon <-> Consumers -->
+  <path class="edge" d="M 178 468 L 178 516" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+  <rect class="edge-label-bg" x="122" y="485" width="112" height="17" rx="3" />
+  <text class="edge-label" x="178" y="497" text-anchor="middle">POSIX syscalls</text>
 
-  <!-- Inter-column connectors -->
-  <line x1="348" y1="471" x2="367" y2="471" stroke="#8b949e" stroke-width="1.5" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
-  <line x1="673" y1="471" x2="692" y2="471" stroke="#8b949e" stroke-width="1.5" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+  <path class="edge" d="M 722 468 L 722 516" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+  <rect class="edge-label-bg" x="668" y="485" width="108" height="17" rx="3" />
+  <text class="edge-label" x="722" y="497" text-anchor="middle">CLI / Control RPC</text>
 
-  <!-- Arrows Tier 3 -> Tier 4 -->
-  <line x1="195" y1="542" x2="195" y2="572" stroke="#3fb950" stroke-width="1.8" marker-start="url(#arr-green)" marker-end="url(#arr-green)" />
-  <text class="edge-label" x="208" y="562" fill="#7ee787">Standard POSIX syscalls</text>
+  <!-- Consumers -->
+  <rect class="node" x="56" y="518" width="320" height="42" rx="6" />
+  <text class="label" x="216" y="544" text-anchor="middle">POSIX Apps, Compilers &amp; Build Tools</text>
 
-  <line x1="845" y1="542" x2="845" y2="572" stroke="#a371f7" stroke-width="1.8" marker-start="url(#arr-purple)" marker-end="url(#arr-purple)" />
-  <text class="edge-label" x="832" y="562" text-anchor="end" fill="#d2a8ff">Control RPC &amp; CLI</text>
-
-  <!-- TIER 4: Consumers -->
-  <rect class="card" x="28" y="576" width="474" height="52" rx="8" stroke="#3fb950" stroke-opacity="0.5" />
-  <text class="card-title" x="46" y="598">Unmodified POSIX Apps, Compilers &amp; Build Tools</text>
-  <text class="card-sub" x="46" y="616">open · read · write · rename · rm — transparent mounted workspace</text>
-
-  <rect class="card" x="538" y="576" width="474" height="52" rx="8" stroke="#a371f7" stroke-opacity="0.5" />
-  <text class="card-title" x="556" y="598">AI Coding Agents &amp; Orchestrators</text>
-  <text class="card-sub" x="556" y="616">merklefs grep · candidates -0 | xargs -0 rg · snapshot · clone · swap-subtree</text>
+  <rect class="node" x="524" y="518" width="320" height="42" rx="6" />
+  <text class="label" x="684" y="544" text-anchor="middle">AI Coding Agents &amp; Orchestrators</text>
 </svg>
+
