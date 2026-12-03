@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use merklefs_cas::{CasConfig, CasStore, NoopFetcher};
@@ -536,6 +538,570 @@ fn differential_randomized_ops_against_reference_model() {
                 }
             }
         }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn fill_u32_pattern(seq: u32, len: usize) -> Vec<u8> {
+    assert_eq!(len % 4, 0);
+    let mut buf = vec![0u8; len];
+    let bytes = seq.to_le_bytes();
+    for chunk in buf.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&bytes);
+    }
+    buf
+}
+
+fn assert_uniform_u32_pattern(data: &[u8], context: &str) -> u32 {
+    assert!(
+        !data.is_empty() && data.len() % 4 == 0,
+        "{context}: unexpected len {}",
+        data.len()
+    );
+    let first = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    for (idx, chunk) in data.chunks_exact(4).enumerate() {
+        let v = u32::from_le_bytes(chunk.try_into().unwrap());
+        assert_eq!(
+            v, first,
+            "{context}: torn write detected at word {idx} (expected {first}, got {v})"
+        );
+    }
+    first
+}
+
+#[test]
+fn concurrent_write_and_snapshot_advance_base_never_loses_or_tears_writes() {
+    let tmp = temp_dir("conc-write-snap");
+    let cas = setup_cas(&tmp);
+
+    const FIXED_LEN: usize = 64 * 1024;
+    let init_fixed = fill_u32_pattern(0, FIXED_LEN);
+    let init_fixed_cid = cas.put_blob_bytes_local(&init_fixed).unwrap();
+    let init_grow = fill_u32_pattern(0, 1024);
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_blob(
+                b"fixed.bin".to_vec(),
+                0o644,
+                FIXED_LEN as u64,
+                1,
+                init_fixed_cid,
+            ),
+            DirEntryInput::file_inline(b"grow.bin".to_vec(), 0o644, 1, init_grow),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "conc-ws".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    let (fixed_ino, _) = mnt.lookup(ROOT_INO, b"fixed.bin").unwrap();
+    let (grow_ino, _) = mnt.lookup(ROOT_INO, b"grow.bin").unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+
+    let snap_mnt = Arc::clone(&mnt);
+    let snap_cas = Arc::clone(&cas);
+    let snap_tmp = tmp.clone();
+    let snap_done = Arc::clone(&done);
+    let snapshotter = thread::spawn(move || {
+        let mut prev_fixed_seq = 0u32;
+        let mut prev_grow_seq = 0u32;
+        let mut snaps = 0usize;
+
+        while !snap_done.load(Ordering::Acquire) || snaps < 8 {
+            let frozen = snap_mnt.seal_snapshot().unwrap();
+            let plan = materialize_snapshot(&snap_cas, &frozen).unwrap();
+            let snap_root = plan.new_base_root;
+            assert!(snap_mnt.advance_base(plan).unwrap());
+
+            let ro = MountInstance::new(
+                MountConfig {
+                    mount_id: format!("ro-{snaps}"),
+                    root_shard_id: snap_root,
+                    scratch_root: snap_tmp.join("scratch"),
+                    read_only: true,
+                },
+                Arc::clone(&snap_cas),
+            )
+            .unwrap();
+
+            let (f_ino, f_attrs) = ro.lookup(ROOT_INO, b"fixed.bin").unwrap();
+            assert_eq!(f_attrs.size as usize, FIXED_LEN);
+            let f_bytes = ro.read(f_ino, 0, FIXED_LEN + 64).unwrap();
+            assert_eq!(f_bytes.len(), FIXED_LEN);
+            let f_seq = assert_uniform_u32_pattern(&f_bytes, "fixed.bin snapshot");
+            assert!(
+                f_seq >= prev_fixed_seq,
+                "fixed.bin regressed across snapshots: {f_seq} < {prev_fixed_seq}"
+            );
+            prev_fixed_seq = f_seq;
+
+            let (g_ino, g_attrs) = ro.lookup(ROOT_INO, b"grow.bin").unwrap();
+            let g_bytes = ro.read(g_ino, 0, (g_attrs.size as usize) + 64).unwrap();
+            assert_eq!(
+                g_bytes.len(),
+                g_attrs.size as usize,
+                "grow.bin attrs.size mismatch in snapshot {snaps}"
+            );
+            let g_seq = assert_uniform_u32_pattern(&g_bytes, "grow.bin snapshot");
+            assert_eq!(
+                g_bytes.len(),
+                1024 + (g_seq as usize) * 256,
+                "grow.bin size does not match sequence {g_seq} in snapshot {snaps}"
+            );
+            assert!(
+                g_seq >= prev_grow_seq,
+                "grow.bin regressed across snapshots: {g_seq} < {prev_grow_seq}"
+            );
+            prev_grow_seq = g_seq;
+
+            snaps += 1;
+            if snap_done.load(Ordering::Acquire) && snaps >= 8 {
+                break;
+            }
+        }
+        snaps
+    });
+
+    const ROUNDS: u32 = 120;
+    for seq in 1..=ROUNDS {
+        let fixed_payload = fill_u32_pattern(seq, FIXED_LEN);
+        assert_eq!(mnt.write(fixed_ino, 0, &fixed_payload).unwrap(), FIXED_LEN);
+        // Immediate readback must NEVER lose an acknowledged write across ADVANCE_BASE!
+        let f_attrs = mnt.getattr(fixed_ino).unwrap();
+        assert_eq!(f_attrs.size as usize, FIXED_LEN);
+        let f_got = mnt.read(fixed_ino, 0, FIXED_LEN + 64).unwrap();
+        assert_eq!(
+            assert_uniform_u32_pattern(&f_got, "fixed.bin live readback"),
+            seq,
+            "acknowledged write seq={seq} lost on fixed.bin"
+        );
+
+        let grow_len = 1024 + (seq as usize) * 256;
+        let grow_payload = fill_u32_pattern(seq, grow_len);
+        assert_eq!(mnt.write(grow_ino, 0, &grow_payload).unwrap(), grow_len);
+        let g_attrs = mnt.getattr(grow_ino).unwrap();
+        assert_eq!(g_attrs.size as usize, grow_len);
+        let g_got = mnt.read(grow_ino, 0, grow_len + 64).unwrap();
+        assert_eq!(g_got.len(), grow_len);
+        assert_eq!(
+            assert_uniform_u32_pattern(&g_got, "grow.bin live readback"),
+            seq,
+            "acknowledged write seq={seq} lost on grow.bin"
+        );
+    }
+
+    done.store(true, Ordering::Release);
+    let snaps = snapshotter.join().unwrap();
+    assert!(snaps >= 8);
+
+    // Final snapshot must persist the final acknowledged writes verbatim.
+    let final_snap = mnt.snapshot(None).unwrap();
+    let check = MountInstance::new(
+        MountConfig {
+            mount_id: "conc-ws-final".into(),
+            root_shard_id: final_snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (cf, _) = check.lookup(ROOT_INO, b"fixed.bin").unwrap();
+    assert_eq!(
+        assert_uniform_u32_pattern(&check.read(cf, 0, FIXED_LEN + 64).unwrap(), "final fixed"),
+        ROUNDS
+    );
+    let (cg, cg_attrs) = check.lookup(ROOT_INO, b"grow.bin").unwrap();
+    let final_grow_len = 1024 + (ROUNDS as usize) * 256;
+    assert_eq!(cg_attrs.size as usize, final_grow_len);
+    assert_eq!(
+        assert_uniform_u32_pattern(
+            &check.read(cg, 0, final_grow_len + 64).unwrap(),
+            "final grow"
+        ),
+        ROUNDS
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn concurrent_write_and_truncate_never_detaches_or_corrupts_size() {
+    let tmp = temp_dir("conc-write-trunc");
+    let cas = setup_cas(&tmp);
+
+    const WRITE_LEN: usize = 32 * 1024;
+    const SHORT_LEN: usize = 4096;
+    let init_cid = cas.put_blob_bytes_local(&vec![1u8; WRITE_LEN]).unwrap();
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_blob(
+            b"target.bin".to_vec(),
+            0o644,
+            WRITE_LEN as u64,
+            1,
+            init_cid,
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "conc-wt".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (ino, _) = mnt.lookup(ROOT_INO, b"target.bin").unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+
+    let assert_valid_file_state = |bytes: &[u8], attrs_size: u64, ctx: &str| {
+        assert_eq!(
+            bytes.len(),
+            attrs_size as usize,
+            "{ctx}: attrs.size ({attrs_size}) != readable bytes ({})",
+            bytes.len()
+        );
+        assert!(
+            matches!(bytes.len(), 0 | SHORT_LEN | WRITE_LEN),
+            "{ctx}: unexpected file length {}",
+            bytes.len()
+        );
+        if let Some(&first) = bytes.first() {
+            assert!(
+                bytes.iter().all(|&b| b == first),
+                "{ctx}: mixed/torn bytes detected (len={})",
+                bytes.len()
+            );
+        }
+    };
+
+    let w_mnt = Arc::clone(&mnt);
+    let writer = thread::spawn(move || {
+        for i in 1..=200u32 {
+            let tag = ((i % 250) + 1) as u8;
+            let payload = vec![tag; WRITE_LEN];
+            assert_eq!(w_mnt.write(ino, 0, &payload).unwrap(), WRITE_LEN);
+        }
+    });
+
+    let t_mnt = Arc::clone(&mnt);
+    let truncator = thread::spawn(move || {
+        for i in 0..200u32 {
+            match i % 3 {
+                0 => {
+                    t_mnt.setattr(ino, None, Some(0), None).unwrap();
+                }
+                1 => {
+                    t_mnt
+                        .setattr(ino, None, Some(SHORT_LEN as u64), None)
+                        .unwrap();
+                }
+                _ => {
+                    let _ = t_mnt.open_handle(ino, true, true).unwrap();
+                    t_mnt.release_handle(ino);
+                }
+            }
+        }
+    });
+
+    let s_mnt = Arc::clone(&mnt);
+    let s_cas = Arc::clone(&cas);
+    let s_tmp = tmp.clone();
+    let s_done = Arc::clone(&done);
+    let snapshotter = thread::spawn(move || {
+        let mut snaps = 0usize;
+        while !s_done.load(Ordering::Acquire) || snaps < 6 {
+            let snap = s_mnt.snapshot(None).unwrap();
+            let ro = MountInstance::new(
+                MountConfig {
+                    mount_id: format!("wt-ro-{snaps}"),
+                    root_shard_id: snap.new_root_shard_id,
+                    scratch_root: s_tmp.join("scratch"),
+                    read_only: true,
+                },
+                Arc::clone(&s_cas),
+            )
+            .unwrap();
+            let (r_ino, r_attrs) = ro.lookup(ROOT_INO, b"target.bin").unwrap();
+            let r_bytes = ro.read(r_ino, 0, WRITE_LEN + 64).unwrap();
+            assert_valid_file_state(&r_bytes, r_attrs.size, "concurrent write+truncate snapshot");
+            snaps += 1;
+            if s_done.load(Ordering::Acquire) && snaps >= 6 {
+                break;
+            }
+        }
+        snaps
+    });
+
+    writer.join().unwrap();
+    truncator.join().unwrap();
+    done.store(true, Ordering::Release);
+    assert!(snapshotter.join().unwrap() >= 6);
+
+    // Live state must be internally consistent after all contention finishes.
+    let live_attrs = mnt.getattr(ino).unwrap();
+    let live_bytes = mnt.read(ino, 0, WRITE_LEN + 64).unwrap();
+    assert_valid_file_state(&live_bytes, live_attrs.size, "post-contention live state");
+
+    // A subsequent write must land cleanly on the live backing and survive snapshot.
+    let final_payload = vec![0xEEu8; WRITE_LEN];
+    mnt.write(ino, 0, &final_payload).unwrap();
+    assert_eq!(mnt.getattr(ino).unwrap().size as usize, WRITE_LEN);
+    assert_eq!(mnt.read(ino, 0, WRITE_LEN + 64).unwrap(), final_payload);
+    let final_snap = mnt.snapshot(None).unwrap();
+    let check = MountInstance::new(
+        MountConfig {
+            mount_id: "wt-final".into(),
+            root_shard_id: final_snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (c_ino, c_attrs) = check.lookup(ROOT_INO, b"target.bin").unwrap();
+    assert_eq!(c_attrs.size as usize, WRITE_LEN);
+    assert_eq!(check.read(c_ino, 0, WRITE_LEN + 64).unwrap(), final_payload);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn concurrent_chunked_write_snapshot_and_truncate_consistency() {
+    let tmp = temp_dir("conc-chunked");
+    let cas = setup_cas(&tmp);
+
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let file_size = (cs as u64) * 4;
+    let init_chunk = vec![0u8; cs];
+    let c0_id = cas.put_blob_bytes_local(&init_chunk).unwrap();
+    let (ext_id, ext_bytes) = ExtentShardBuilder::encode(
+        file_size,
+        DEFAULT_CHUNK_SIZE,
+        &[c0_id, Hash256::ZERO, Hash256::ZERO, Hash256::ZERO],
+    )
+    .unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_chunked(
+                b"chunked_snap.bin".to_vec(),
+                0o644,
+                file_size,
+                1,
+                ext_id,
+            ),
+            DirEntryInput::file_chunked(
+                b"chunked_trunc_nz.bin".to_vec(),
+                0o644,
+                file_size,
+                1,
+                ext_id,
+            ),
+            DirEntryInput::file_chunked(
+                b"chunked_trunc_zero.bin".to_vec(),
+                0o644,
+                file_size,
+                1,
+                ext_id,
+            ),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "conc-ch".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Part A: Cross-chunk `write_chunked()` racing with `seal_snapshot` + `advance_base`.
+    let (snap_ino, _) = mnt.lookup(ROOT_INO, b"chunked_snap.bin").unwrap();
+    const CROSS_LEN: usize = 64 * 1024;
+    let boundary_off = (cs as u64) * 2 - (CROSS_LEN as u64 / 2);
+
+    let done_a = Arc::new(AtomicBool::new(false));
+    let s_mnt = Arc::clone(&mnt);
+    let s_cas = Arc::clone(&cas);
+    let s_tmp = tmp.clone();
+    let s_done = Arc::clone(&done_a);
+    let snap_thread = thread::spawn(move || {
+        let mut prev_seq = 0u32;
+        let mut snaps = 0usize;
+        while !s_done.load(Ordering::Acquire) || snaps < 5 {
+            let frozen = s_mnt.seal_snapshot().unwrap();
+            let plan = materialize_snapshot(&s_cas, &frozen).unwrap();
+            let snap_root = plan.new_base_root;
+            assert!(s_mnt.advance_base(plan).unwrap());
+
+            let ro = MountInstance::new(
+                MountConfig {
+                    mount_id: format!("ch-ro-{snaps}"),
+                    root_shard_id: snap_root,
+                    scratch_root: s_tmp.join("scratch"),
+                    read_only: true,
+                },
+                Arc::clone(&s_cas),
+            )
+            .unwrap();
+            let (r_ino, r_attrs) = ro.lookup(ROOT_INO, b"chunked_snap.bin").unwrap();
+            assert_eq!(r_attrs.size, file_size);
+            let got = ro.read(r_ino, boundary_off, CROSS_LEN).unwrap();
+            let seq = assert_uniform_u32_pattern(&got, "chunked cross-boundary snapshot");
+            assert!(
+                seq >= prev_seq,
+                "chunked snapshot regressed: {seq} < {prev_seq}"
+            );
+            prev_seq = seq;
+            snaps += 1;
+            if s_done.load(Ordering::Acquire) && snaps >= 5 {
+                break;
+            }
+        }
+        snaps
+    });
+
+    const CHUNK_ROUNDS: u32 = 40;
+    for seq in 1..=CHUNK_ROUNDS {
+        let payload = fill_u32_pattern(seq, CROSS_LEN);
+        assert_eq!(
+            mnt.write(snap_ino, boundary_off, &payload).unwrap(),
+            CROSS_LEN
+        );
+        // Immediate readback must never lose an acknowledged cross-chunk write across ADVANCE_BASE.
+        let got = mnt.read(snap_ino, boundary_off, CROSS_LEN).unwrap();
+        assert_eq!(
+            assert_uniform_u32_pattern(&got, "chunked live readback"),
+            seq,
+            "acknowledged cross-chunk write seq={seq} lost"
+        );
+    }
+
+    done_a.store(true, Ordering::Release);
+    assert!(snap_thread.join().unwrap() >= 5);
+
+    // Part B: Concurrent `write_chunked()` + non-zero chunked truncate (stays `Chunked`)
+    // AND concurrent `write_chunked()` + `truncate(0)` (`Chunked` -> `DirtyScratch`) + `snapshot()`.
+    let (trunc_nz_ino, _) = mnt.lookup(ROOT_INO, b"chunked_trunc_nz.bin").unwrap();
+    let (trunc_zero_ino, _) = mnt.lookup(ROOT_INO, b"chunked_trunc_zero.bin").unwrap();
+    let done_b = Arc::new(AtomicBool::new(false));
+
+    let w_mnt = Arc::clone(&mnt);
+    let writer_b = thread::spawn(move || {
+        for i in 1..=60u32 {
+            let tag = ((i % 200) + 1) as u8;
+            let payload = vec![tag; 16 * 1024];
+            let cross_off = (cs as u64) - 8 * 1024;
+            assert_eq!(
+                w_mnt.write(trunc_nz_ino, cross_off, &payload).unwrap(),
+                payload.len(),
+                "write_chunked during non-zero chunked truncate must succeed"
+            );
+            let off_z = if i % 2 == 0 { 0 } else { cross_off };
+            assert_eq!(
+                w_mnt.write(trunc_zero_ino, off_z, &payload).unwrap(),
+                payload.len(),
+                "write during Chunked->DirtyScratch truncate(0) must never fail"
+            );
+        }
+    });
+
+    let t_mnt = Arc::clone(&mnt);
+    let trunc_b = thread::spawn(move || {
+        for i in 0..40u32 {
+            let nz_size = if i % 2 == 0 {
+                (cs as u64) + 4096
+            } else {
+                (cs as u64) * 2 + 8192
+            };
+            t_mnt
+                .setattr(trunc_nz_ino, None, Some(nz_size), None)
+                .unwrap();
+
+            let z_size = match i % 3 {
+                0 => (cs as u64) + 4096,
+                1 => 0,
+                _ => 8192,
+            };
+            t_mnt
+                .setattr(trunc_zero_ino, None, Some(z_size), None)
+                .unwrap();
+        }
+    });
+
+    let sb_mnt = Arc::clone(&mnt);
+    let sb_done = Arc::clone(&done_b);
+    let snap_b = thread::spawn(move || {
+        let mut snaps = 0usize;
+        while !sb_done.load(Ordering::Acquire) || snaps < 3 {
+            sb_mnt.snapshot(None).unwrap();
+            snaps += 1;
+            if sb_done.load(Ordering::Acquire) && snaps >= 3 {
+                break;
+            }
+        }
+        snaps
+    });
+
+    writer_b.join().unwrap();
+    trunc_b.join().unwrap();
+    done_b.store(true, Ordering::Release);
+    assert!(snap_b.join().unwrap() >= 3);
+
+    // Final snapshot consistency check after `Chunked` + truncate + snapshot contention.
+    let final_snap = mnt.snapshot(None).unwrap();
+    let check = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-final".into(),
+            root_shard_id: final_snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (cs_ino, cs_attrs) = check.lookup(ROOT_INO, b"chunked_snap.bin").unwrap();
+    assert_eq!(cs_attrs.size, file_size);
+    assert_eq!(
+        assert_uniform_u32_pattern(
+            &check.read(cs_ino, boundary_off, CROSS_LEN).unwrap(),
+            "final chunked_snap"
+        ),
+        CHUNK_ROUNDS
+    );
+
+    for (name, live_ino) in [
+        (&b"chunked_trunc_nz.bin"[..], trunc_nz_ino),
+        (&b"chunked_trunc_zero.bin"[..], trunc_zero_ino),
+    ] {
+        let (ct_ino, ct_attrs) = check.lookup(ROOT_INO, name).unwrap();
+        let live_t_attrs = mnt.getattr(live_ino).unwrap();
+        assert_eq!(ct_attrs.size, live_t_attrs.size);
+        let read_back = check.read(ct_ino, 0, (ct_attrs.size as usize) + 64).unwrap();
+        assert_eq!(read_back.len(), ct_attrs.size as usize);
     }
 
     let _ = fs::remove_dir_all(&tmp);
