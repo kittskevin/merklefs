@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use merklefs_delta::{InodeAttrs, InodeId};
+use merklefs_delta::{validate_mount_id, InodeAttrs, InodeId};
 use merklefs_fs::{DirHandle, MountInstance, OpenFileBacking};
 use merklefs_format::EntryKind;
 use parking_lot::Mutex;
@@ -34,10 +34,44 @@ pub enum FuseTransportMode {
 pub enum FuseError {
     #[error("invalid mountpoint path")]
     InvalidPath,
+    #[error("invalid mount_id: {0}")]
+    InvalidMountId(&'static str),
     #[error("failed to create libfuse session")]
     SessionCreateFailed,
     #[error("failed to mount FUSE filesystem at {0}")]
     MountFailed(PathBuf),
+}
+
+/// Build the `-o` FUSE mount option string after strictly validating `mount_id`
+/// so caller-controlled IDs can never inject extra FUSE options (e.g. `x,allow_other`).
+pub fn build_fuse_mount_options(
+    mount_id: &str,
+    read_only: bool,
+    use_io_uring: bool,
+    io_uring_q_depth: u32,
+) -> Result<String, FuseError> {
+    validate_mount_id(mount_id).map_err(FuseError::InvalidMountId)?;
+
+    let mut opt_parts = vec![
+        format!("fsname=merklefs:{mount_id}"),
+        "default_permissions".to_string(),
+    ];
+    if read_only {
+        opt_parts.push("ro".to_string());
+    }
+    if use_io_uring {
+        opt_parts.push("io_uring".to_string());
+        opt_parts.push(format!("io_uring_q_depth={io_uring_q_depth}"));
+    }
+
+    let joined = opt_parts.join(",");
+    let expected_parts = 2 + usize::from(read_only) + if use_io_uring { 2 } else { 0 };
+    if joined.split(',').count() != expected_parts {
+        return Err(FuseError::InvalidMountId(
+            "mount_id injected unexpected FUSE mount option",
+        ));
+    }
+    Ok(joined)
 }
 
 #[derive(Debug, Clone)]
@@ -1086,9 +1120,19 @@ pub fn mount_merklefs(
     mountpoint: impl Into<PathBuf>,
     opts: FuseMountOptions,
 ) -> Result<FuseMountHandle, FuseError> {
+    validate_mount_id(mount.mount_id()).map_err(FuseError::InvalidMountId)?;
     let mountpoint = mountpoint.into();
     let c_mnt = CString::new(mountpoint.to_string_lossy().as_bytes())
         .map_err(|_| FuseError::InvalidPath)?;
+
+    let use_io_uring = opts.transport == FuseTransportMode::IoUring && kernel_uring_enabled();
+    let opt_str = build_fuse_mount_options(
+        mount.mount_id(),
+        mount.read_only(),
+        use_io_uring,
+        opts.io_uring_q_depth,
+    )?;
+    let c_opts = CString::new(opt_str).map_err(|_| FuseError::InvalidPath)?;
 
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
@@ -1107,24 +1151,10 @@ pub fn mount_merklefs(
         inval_tx: Mutex::new(None),
     });
 
-    let use_io_uring = opts.transport == FuseTransportMode::IoUring && kernel_uring_enabled();
     if opts.transport == FuseTransportMode::ClassicAsync {
         let pool = AsyncFaultPool::start(opts.async_workers, Arc::clone(&state));
         *state.async_pool.lock() = Some(pool);
     }
-
-    let mut opt_parts = vec![
-        format!("fsname=merklefs:{}", mount.mount_id()),
-        "default_permissions".to_string(),
-    ];
-    if mount.read_only() {
-        opt_parts.push("ro".to_string());
-    }
-    if use_io_uring {
-        opt_parts.push("io_uring".to_string());
-        opt_parts.push(format!("io_uring_q_depth={}", opts.io_uring_q_depth));
-    }
-    let c_opts = CString::new(opt_parts.join(",")).map_err(|_| FuseError::InvalidPath)?;
 
     let cb = Box::new(MkCallbacks {
         want_passthrough: if opts.enable_passthrough && !opts.strict_posix {
@@ -1230,4 +1260,45 @@ pub fn mount_merklefs(
         loop_thread: Some(loop_thread),
         _callbacks_box: cb_ptr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_fuse_mount_options_rejects_option_injection_and_traversal() {
+        for bad in [
+            "x,allow_other",
+            "x,allow_root",
+            "x,suid,dev",
+            "",
+            ".",
+            "..",
+            "../escape",
+            "/tmp/evil",
+            "bad=opt",
+            "with space",
+            "with\0nul",
+            "with\nnewline",
+        ] {
+            let res = build_fuse_mount_options(bad, false, true, 64);
+            assert!(
+                matches!(res, Err(FuseError::InvalidMountId(_))),
+                "expected InvalidMountId for {bad:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_fuse_mount_options_formats_valid_mount_ids() {
+        assert_eq!(
+            build_fuse_mount_options("sb-a_1", false, false, 64).unwrap(),
+            "fsname=merklefs:sb-a_1,default_permissions"
+        );
+        assert_eq!(
+            build_fuse_mount_options("sb-a_1", true, true, 128).unwrap(),
+            "fsname=merklefs:sb-a_1,default_permissions,ro,io_uring,io_uring_q_depth=128"
+        );
+    }
 }

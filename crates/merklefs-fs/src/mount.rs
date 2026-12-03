@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use merklefs_cas::{CasFd, CasStore};
 use merklefs_delta::{
-    DeltaEntry, DeltaLayer, FileBacking, FrozenInode, FrozenLayer, InodeAttrs, InodeId,
-    InodeRecord, InodeState, PromotedFileTarget, RebasePlan, ScratchManager, ROOT_INO,
+    validate_mount_id, DeltaEntry, DeltaLayer, FileBacking, FrozenInode, FrozenLayer, InodeAttrs,
+    InodeId, InodeRecord, InodeState, PromotedFileTarget, RebasePlan, ScratchManager, ROOT_INO,
     SYNTHETIC_INO_BIT,
 };
 use merklefs_format::{
@@ -273,6 +273,7 @@ pub struct MountInstance {
 
 impl MountInstance {
     pub fn new(cfg: MountConfig, cas: Arc<CasStore>) -> Result<Arc<Self>, FsError> {
+        validate_mount_id(&cfg.mount_id).map_err(FsError::InvalidArg)?;
         // Validate root shard exists and is readable.
         let _ = cas.ensure_dir_shard(cfg.root_shard_id)?;
         let scratch = ScratchManager::new(&cfg.scratch_root, &cfg.mount_id)?;

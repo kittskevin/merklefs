@@ -540,3 +540,115 @@ fn differential_randomized_ops_against_reference_model() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn mount_instance_rejects_invalid_and_traversal_mount_ids() {
+    let tmp = temp_dir("mount-id-validation");
+    let scratch_root = tmp.join("scratch");
+    let escape_dir = tmp.join("escape");
+    fs::create_dir_all(&scratch_root).unwrap();
+    fs::create_dir_all(&escape_dir).unwrap();
+    fs::write(scratch_root.join("live.txt"), b"keep").unwrap();
+    fs::write(escape_dir.join("outside.txt"), b"outside").unwrap();
+
+    let cas = setup_cas(&tmp);
+    let root = build_prolly_dir(&[], cas.as_ref()).unwrap();
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "/tmp/evil",
+        "x,allow_other",
+        "a/b",
+        "a\\b",
+    ] {
+        let res = MountInstance::new(
+            MountConfig {
+                mount_id: bad.into(),
+                root_shard_id: root,
+                scratch_root: scratch_root.clone(),
+                read_only: false,
+            },
+            Arc::clone(&cas),
+        );
+        assert!(
+            matches!(res, Err(FsError::InvalidArg(_))),
+            "expected InvalidArg for mount_id {bad:?}"
+        );
+    }
+
+    assert_eq!(fs::read(scratch_root.join("live.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(escape_dir.join("outside.txt")).unwrap(), b"outside");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mount_instance_reuse_same_mount_id_while_old_arc_alive() {
+    let tmp = temp_dir("mount-id-reuse");
+    let scratch_root = tmp.join("scratch");
+    let cas = setup_cas(&tmp);
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"seed.txt".to_vec(),
+            0o644,
+            1,
+            b"seed".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let old_mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "reused-mnt".into(),
+            root_shard_id: root,
+            scratch_root: scratch_root.clone(),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (old_ino, _) = old_mnt.create(ROOT_INO, b"old.txt", 0o644).unwrap();
+    old_mnt.write(old_ino, 0, b"old-content").unwrap();
+
+    // New mount reuses the same mount_id while `old_mnt` Arc is still alive.
+    let new_mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "reused-mnt".into(),
+            root_shard_id: root,
+            scratch_root: scratch_root.clone(),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (new_ino, _) = new_mnt.create(ROOT_INO, b"new.txt", 0o644).unwrap();
+    new_mnt.write(new_ino, 0, b"new-content").unwrap();
+
+    // Dropping old_mnt must NOT delete new_mnt's scratch directory or files!
+    drop(old_mnt);
+
+    assert_eq!(new_mnt.read(new_ino, 0, 64).unwrap(), b"new-content");
+    let (extra_ino, _) = new_mnt.create(ROOT_INO, b"after_drop.txt", 0o644).unwrap();
+    new_mnt.write(extra_ino, 0, b"still-working").unwrap();
+
+    let snap = new_mnt.snapshot(None).unwrap();
+    let verify = MountInstance::new(
+        MountConfig {
+            mount_id: "verify-after-reuse".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root,
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (v_new, _) = verify.lookup(ROOT_INO, b"new.txt").unwrap();
+    let (v_extra, _) = verify.lookup(ROOT_INO, b"after_drop.txt").unwrap();
+    assert_eq!(verify.read(v_new, 0, 64).unwrap(), b"new-content");
+    assert_eq!(verify.read(v_extra, 0, 64).unwrap(), b"still-working");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
