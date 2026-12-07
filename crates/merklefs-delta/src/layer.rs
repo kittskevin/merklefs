@@ -60,6 +60,7 @@ pub enum FrozenInode {
         /// Private `FICLONE`d dirty chunk clones.
         dirty_chunks: HashMap<u32, (Arc<File>, PathBuf)>,
         logical_size: u64,
+        base_valid_len: u64,
         attrs: InodeAttrs,
     },
     Dir {

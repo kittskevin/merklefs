@@ -14,13 +14,15 @@ use std::sync::Arc;
 use merklefs_cas::{CasConfig, CasStore, NoopFetcher, ObjectFetcher};
 use merklefs_cas_rpc::{CasRpcClient, CasRpcServer, ClientConfig, RpcEndpoint, ServerConfig};
 use merklefs_delta::{InodeId, ROOT_INO};
-use merklefs_format::{EntryKind, Hash256};
+use merklefs_format::{
+    build_prolly_dir, DirEntryInput, EntryKind, ExtentShardBuilder, Hash256, DEFAULT_CHUNK_SIZE,
+};
 use merklefs_fs::{ingest_dir, MountConfig, MountInstance};
 use merklefs_index::{
-    build_trigram_index, compile_query, verify_doc_table_against_tree, DocInput, IndexError,
-    QueryPlan, SearchEngine, SearchOptions, TrigramIndexCache, ValidatedTrigramIndex,
-    BINARY_SNIFF_BYTES, DEFAULT_MAX_INDEXED_FILE_BYTES, DOC_FLAG_BINARY, DOC_FLAG_CHUNKED,
-    DOC_FLAG_INLINE, DOC_FLAG_TOO_LARGE,
+    build_trigram_index, compile_query, read_merkle_file_bytes, verify_doc_table_against_tree,
+    DocInput, IndexError, QueryPlan, SearchEngine, SearchOptions, TrigramIndexCache,
+    ValidatedTrigramIndex, BINARY_SNIFF_BYTES, DEFAULT_MAX_INDEXED_FILE_BYTES, DOC_FLAG_BINARY,
+    DOC_FLAG_CHUNKED, DOC_FLAG_INLINE, DOC_FLAG_TOO_LARGE,
 };
 use tempfile::TempDir;
 
@@ -616,4 +618,64 @@ fn remote_cold_cas_zero_hydration_and_gc_sweep() {
     assert!(gc_cas.try_get_local_trigram_index(fake_root).is_none());
 
     drop(srv);
+}
+
+#[test]
+fn read_tree_entry_bytes_reads_shrunk_then_extended_chunked_file_completely() {
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(CasConfig::new(tmp.path().join("cas")), Arc::new(NoopFetcher)).unwrap();
+
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let cs_u64 = cs as u64;
+    let init_size = cs_u64 * 3;
+    let c0 = cas.put_blob_bytes_local(&vec![b'A'; cs]).unwrap();
+    let c1 = cas.put_blob_bytes_local(&vec![b'B'; cs]).unwrap();
+    let c2 = cas.put_blob_bytes_local(&vec![b'C'; cs]).unwrap();
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0, c1, c2]).unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_chunked(
+            b"shrunk.bin".to_vec(),
+            0o644,
+            init_size,
+            1,
+            ext_id,
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "idx-chunked".into(),
+            root_shard_id: root,
+            scratch_root: tmp.path().join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    let (ino, _) = mnt.lookup(ROOT_INO, b"shrunk.bin").unwrap();
+    let shrink_size = cs_u64 + 2048;
+    let tail_off = cs_u64 * 2 + 128;
+    let tail_marker = b"TAIL_AFTER_GAP";
+    let final_size = tail_off + tail_marker.len() as u64;
+
+    mnt.setattr(ino, None, Some(shrink_size), None).unwrap();
+    mnt.write(ino, tail_off, tail_marker).unwrap();
+    let snap = mnt.snapshot(None).unwrap();
+
+    let (bytes, truncated, _, _) =
+        read_merkle_file_bytes(&cas, snap.new_root_shard_id, b"shrunk.bin", final_size as usize + 64)
+            .unwrap()
+            .expect("shrunk.bin must exist in snapshot");
+    assert!(!truncated);
+    assert_eq!(bytes.len(), final_size as usize);
+    assert!(bytes[..cs].iter().all(|&b| b == b'A'));
+    assert!(bytes[cs..shrink_size as usize].iter().all(|&b| b == b'B'));
+    assert!(bytes[shrink_size as usize..tail_off as usize].iter().all(|&b| b == 0));
+    assert_eq!(&bytes[tail_off as usize..], tail_marker);
 }

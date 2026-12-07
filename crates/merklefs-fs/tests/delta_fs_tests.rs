@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use merklefs_cas::{CasConfig, CasStore, NoopFetcher};
 use merklefs_delta::ROOT_INO;
 use merklefs_format::{
-    build_prolly_dir, DirEntryInput, ExtentShardBuilder, Hash256, DEFAULT_CHUNK_SIZE,
+    build_prolly_dir, lookup_prolly_dir, DirEntryInput, ExtentShardBuilder, Hash256,
+    DEFAULT_CHUNK_SIZE, ENTRY_FLAG_CHUNKED,
 };
 use merklefs_fs::snapshot::materialize_snapshot;
 use merklefs_fs::*;
@@ -1214,6 +1215,509 @@ fn mount_instance_reuse_same_mount_id_while_old_arc_alive() {
     let (v_extra, _) = verify.lookup(ROOT_INO, b"after_drop.txt").unwrap();
     assert_eq!(verify.read(v_new, 0, 64).unwrap(), b"new-content");
     assert_eq!(verify.read(v_extra, 0, 64).unwrap(), b"still-working");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_chunked_extent_invariants(
+    cas: &CasStore,
+    root_shard_id: Hash256,
+    name: &[u8],
+    expected_size: u64,
+) -> Arc<merklefs_format::ValidatedExtent> {
+    let (leaf, idx) = lookup_prolly_dir(root_shard_id, name, cas)
+        .unwrap()
+        .expect("chunked file entry missing from snapshot");
+    let e = leaf.entry(idx);
+    assert_ne!(e.flags & ENTRY_FLAG_CHUNKED, 0, "expected ENTRY_FLAG_CHUNKED");
+    assert_eq!(e.size, expected_size);
+    let ext = cas
+        .ensure_extent_shard(e.target_id, Some(expected_size))
+        .unwrap();
+    for cidx in 0..ext.chunk_count() {
+        let cid = ext.chunk_id(cidx);
+        if !cid.is_zero() {
+            let fd = cas.ensure_blob(cid).unwrap();
+            assert_eq!(
+                fd.size(),
+                ext.chunk_len(cidx) as u64,
+                "chunk {cidx} blob size mismatch (published interior/final chunks must be normalized)"
+            );
+        }
+    }
+    ext
+}
+
+#[test]
+fn chunked_shrink_then_extend_zeroes_clean_and_dirty_boundary_and_persists() {
+    let tmp = temp_dir("chunked-shrink-extend");
+    let cas = setup_cas(&tmp);
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let cs_u64 = cs as u64;
+    let init_size = cs_u64 * 4; // 16 MiB
+
+    let c0_id = cas.put_blob_bytes_local(&vec![0x11u8; cs]).unwrap();
+    let c1_id = cas.put_blob_bytes_local(&vec![0x22u8; cs]).unwrap();
+    let c2_id = cas.put_blob_bytes_local(&vec![0x33u8; cs]).unwrap();
+    let c3_id = cas.put_blob_bytes_local(&vec![0x44u8; cs]).unwrap();
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0_id, c1_id, c2_id, c3_id])
+            .unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_chunked(b"clean.bin".to_vec(), 0o644, init_size, 1, ext_id),
+            DirEntryInput::file_chunked(b"dirty.bin".to_vec(), 0o644, init_size, 1, ext_id),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-shrink".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    let shrink_size = cs_u64 + 4096;
+    let extend_size = cs_u64 * 3 + 2 * 1024 * 1024; // 14 MiB
+
+    // Case 1: Clean base boundary chunk shrunk mid-chunk, then extended via setattr(size).
+    let (clean_ino, _) = mnt.lookup(ROOT_INO, b"clean.bin").unwrap();
+    mnt.setattr(clean_ino, None, Some(shrink_size), None)
+        .unwrap();
+    mnt.setattr(clean_ino, None, Some(extend_size), None)
+        .unwrap();
+
+    // Case 2: Already-dirty boundary chunk shrunk mid-chunk, then extended via setattr(size).
+    let (dirty_ino, _) = mnt.lookup(ROOT_INO, b"dirty.bin").unwrap();
+    let dirty_patch = vec![0xAAu8; 64 * 1024];
+    mnt.write(dirty_ino, cs_u64, &dirty_patch).unwrap();
+    mnt.setattr(dirty_ino, None, Some(shrink_size), None)
+        .unwrap();
+    mnt.setattr(dirty_ino, None, Some(extend_size), None)
+        .unwrap();
+
+    let assert_file_matches = |m: &MountInstance, ino: u64, c1_prefix_byte: u8, label: &str| {
+        assert_eq!(m.getattr(ino).unwrap().size, extend_size, "{label}: size");
+        // Straddle the shrink boundary inside chunk 1.
+        let straddle = m.read(ino, shrink_size - 2048, 8192).unwrap();
+        assert_eq!(straddle.len(), 8192);
+        assert!(
+            straddle[..2048].iter().all(|&b| b == c1_prefix_byte),
+            "{label}: bytes before shrink point corrupted"
+        );
+        assert!(
+            straddle[2048..].iter().all(|&b| b == 0),
+            "{label}: old bytes resurrected past shrink boundary"
+        );
+        // Full readback across all 14 MiB.
+        let full = m.read(ino, 0, extend_size as usize + 64).unwrap();
+        assert_eq!(full.len(), extend_size as usize);
+        assert!(full[..cs].iter().all(|&b| b == 0x11), "{label}: chunk 0");
+        assert!(
+            full[cs..shrink_size as usize]
+                .iter()
+                .all(|&b| b == c1_prefix_byte),
+            "{label}: chunk 1 valid prefix"
+        );
+        assert!(
+            full[shrink_size as usize..].iter().all(|&b| b == 0),
+            "{label}: bytes in [shrink_size, extend_size) must all be zero"
+        );
+    };
+
+    assert_file_matches(&mnt, clean_ino, 0x22, "live clean.bin");
+    assert_file_matches(&mnt, dirty_ino, 0xAA, "live dirty.bin");
+
+    // SNAPSHOT and verify persisted ExtentShards + remounted readback.
+    let snap = mnt.snapshot(None).unwrap();
+    let clean_ext =
+        verify_chunked_extent_invariants(&cas, snap.new_root_shard_id, b"clean.bin", extend_size);
+    assert_eq!(clean_ext.chunk_id(0), c0_id, "unmodified chunk 0 should be reused");
+    assert_ne!(clean_ext.chunk_id(1), c1_id, "boundary chunk 1 must be re-hashed");
+    assert!(clean_ext.chunk_id(2).is_zero(), "wholly-truncated chunk 2 must be Hash256::ZERO");
+    assert!(clean_ext.chunk_id(3).is_zero(), "wholly-truncated chunk 3 must be Hash256::ZERO");
+
+    let dirty_ext =
+        verify_chunked_extent_invariants(&cas, snap.new_root_shard_id, b"dirty.bin", extend_size);
+    assert_eq!(dirty_ext.chunk_id(0), c0_id);
+    assert_ne!(dirty_ext.chunk_id(1), c1_id);
+    assert!(dirty_ext.chunk_id(2).is_zero());
+    assert!(dirty_ext.chunk_id(3).is_zero());
+
+    // Live mount after ADVANCE_BASE must still match.
+    assert_file_matches(&mnt, clean_ino, 0x22, "post-advance clean.bin");
+    assert_file_matches(&mnt, dirty_ino, 0xAA, "post-advance dirty.bin");
+
+    // Fresh read-only remount from snapshot must match byte-for-byte.
+    let ro = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-shrink-ro".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (rc_ino, _) = ro.lookup(ROOT_INO, b"clean.bin").unwrap();
+    let (rd_ino, _) = ro.lookup(ROOT_INO, b"dirty.bin").unwrap();
+    assert_file_matches(&ro, rc_ino, 0x22, "remount clean.bin");
+    assert_file_matches(&ro, rd_ino, 0xAA, "remount dirty.bin");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn chunked_shrink_then_write_past_eof_multi_cycle_and_truncate_zero() {
+    let tmp = temp_dir("chunked-shrink-write");
+    let cas = setup_cas(&tmp);
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let cs_u64 = cs as u64;
+    let init_size = cs_u64 * 4; // 16 MiB
+
+    let c0_id = cas.put_blob_bytes_local(&vec![0x11u8; cs]).unwrap();
+    let c1_id = cas.put_blob_bytes_local(&vec![0x22u8; cs]).unwrap();
+    let c2_id = cas.put_blob_bytes_local(&vec![0x33u8; cs]).unwrap();
+    let c3_id = cas.put_blob_bytes_local(&vec![0x44u8; cs]).unwrap();
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0_id, c1_id, c2_id, c3_id])
+            .unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_chunked(b"gap_write.bin".to_vec(), 0o644, init_size, 1, ext_id),
+            DirEntryInput::file_chunked(b"multi_cycle.bin".to_vec(), 0o644, init_size, 1, ext_id),
+            DirEntryInput::file_chunked(b"trunc_zero.bin".to_vec(), 0o644, init_size, 1, ext_id),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-gap".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Subtest A: Shrink across multiple chunks, then write past EOF in BOTH the same boundary
+    // chunk (testing ensure_dirty_chunk copy-up trimming) AND a later truncated chunk.
+    let (gap_ino, _) = mnt.lookup(ROOT_INO, b"gap_write.bin").unwrap();
+    let shrink_a = cs_u64 + 1024;
+    let same_chunk_off = cs_u64 + 8192;
+    let far_chunk_off = cs_u64 * 3 + 500;
+    let same_marker = b"SAME_CHUNK";
+    let far_marker = b"FAR_CHUNK";
+    let expected_gap_size = far_chunk_off + far_marker.len() as u64;
+
+    mnt.setattr(gap_ino, None, Some(shrink_a), None).unwrap();
+    mnt.write(gap_ino, same_chunk_off, same_marker).unwrap();
+    mnt.write(gap_ino, far_chunk_off, far_marker).unwrap();
+
+    let assert_gap = |m: &MountInstance, ino: u64, label: &str| {
+        let data = m.read(ino, 0, expected_gap_size as usize + 64).unwrap();
+        assert_eq!(data.len(), expected_gap_size as usize, "{label}: len");
+        assert!(data[..cs].iter().all(|&b| b == 0x11), "{label}: chunk 0");
+        assert!(
+            data[cs..shrink_a as usize].iter().all(|&b| b == 0x22),
+            "{label}: valid boundary prefix"
+        );
+        assert!(
+            data[shrink_a as usize..same_chunk_off as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "{label}: gap before same-chunk write must be zeros"
+        );
+        assert_eq!(
+            &data[same_chunk_off as usize..same_chunk_off as usize + same_marker.len()],
+            same_marker,
+            "{label}: same_marker"
+        );
+        assert!(
+            data[same_chunk_off as usize + same_marker.len()..far_chunk_off as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "{label}: multi-chunk gap before far write must be zeros"
+        );
+        assert_eq!(
+            &data[far_chunk_off as usize..],
+            far_marker,
+            "{label}: far_marker"
+        );
+    };
+    assert_gap(&mnt, gap_ino, "live gap_write.bin");
+
+    // Subtest B: Multiple shrink/extend cycles:
+    // 16 MiB -> shrink to 5 MiB -> extend to 10 MiB -> write at 9 MiB -> shrink to 2 MiB -> write at 9 MiB.
+    let (mc_ino, _) = mnt.lookup(ROOT_INO, b"multi_cycle.bin").unwrap();
+    let five_mib = 5 * 1024 * 1024u64;
+    let ten_mib = 10 * 1024 * 1024u64;
+    let nine_mib = 9 * 1024 * 1024u64;
+    let two_mib = 2 * 1024 * 1024u64;
+    mnt.setattr(mc_ino, None, Some(five_mib), None).unwrap();
+    mnt.setattr(mc_ino, None, Some(ten_mib), None).unwrap();
+    mnt.write(mc_ino, nine_mib, b"STALE_MID").unwrap();
+    mnt.setattr(mc_ino, None, Some(two_mib), None).unwrap();
+    let fresh_end = b"FRESH_END";
+    mnt.write(mc_ino, nine_mib, fresh_end).unwrap();
+    let expected_mc_size = nine_mib + fresh_end.len() as u64;
+
+    let assert_mc = |m: &MountInstance, ino: u64, label: &str| {
+        let data = m.read(ino, 0, expected_mc_size as usize + 64).unwrap();
+        assert_eq!(data.len(), expected_mc_size as usize, "{label}: len");
+        assert!(
+            data[..two_mib as usize].iter().all(|&b| b == 0x11),
+            "{label}: prefix [0..2MiB)"
+        );
+        assert!(
+            data[two_mib as usize..nine_mib as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "{label}: gap [2MiB..9MiB) must be all zeros"
+        );
+        assert_eq!(&data[nine_mib as usize..], fresh_end, "{label}: fresh_end");
+    };
+    assert_mc(&mnt, mc_ino, "live multi_cycle.bin");
+
+    // Subtest C: truncate(0) on chunked file -> extend -> write past EOF.
+    let (tz_ino, _) = mnt.lookup(ROOT_INO, b"trunc_zero.bin").unwrap();
+    let tz_off = 5 * 1024 * 1024u64;
+    let tz_marker = b"AFTER_ZERO";
+    let expected_tz_size = tz_off + tz_marker.len() as u64;
+    mnt.setattr(tz_ino, None, Some(0), None).unwrap();
+    mnt.setattr(tz_ino, None, Some(tz_off), None).unwrap();
+    mnt.write(tz_ino, tz_off, tz_marker).unwrap();
+
+    let assert_tz = |m: &MountInstance, ino: u64, label: &str| {
+        let data = m.read(ino, 0, expected_tz_size as usize + 64).unwrap();
+        assert_eq!(data.len(), expected_tz_size as usize, "{label}: len");
+        assert!(
+            data[..tz_off as usize].iter().all(|&b| b == 0),
+            "{label}: bytes before write must be zeros after truncate(0)"
+        );
+        assert_eq!(&data[tz_off as usize..], tz_marker, "{label}: tz_marker");
+    };
+    assert_tz(&mnt, tz_ino, "live trunc_zero.bin");
+
+    // SNAPSHOT + inspect persisted sparse zero holes & chunk sizes + remount readback.
+    let snap = mnt.snapshot(None).unwrap();
+
+    let gap_ext = verify_chunked_extent_invariants(
+        &cas,
+        snap.new_root_shard_id,
+        b"gap_write.bin",
+        expected_gap_size,
+    );
+    assert_eq!(gap_ext.chunk_id(0), c0_id);
+    assert!(gap_ext.chunk_id(2).is_zero(), "empty interior gap chunk 2 must be Hash256::ZERO");
+
+    let mc_ext = verify_chunked_extent_invariants(
+        &cas,
+        snap.new_root_shard_id,
+        b"multi_cycle.bin",
+        expected_mc_size,
+    );
+    assert!(mc_ext.chunk_id(1).is_zero(), "wholly-zeroed chunk 1 must be Hash256::ZERO");
+
+    let ro = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-gap-ro".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (rg_ino, _) = ro.lookup(ROOT_INO, b"gap_write.bin").unwrap();
+    let (rm_ino, _) = ro.lookup(ROOT_INO, b"multi_cycle.bin").unwrap();
+    let (rt_ino, _) = ro.lookup(ROOT_INO, b"trunc_zero.bin").unwrap();
+    assert_gap(&ro, rg_ino, "remount gap_write.bin");
+    assert_mc(&ro, rm_ino, "remount multi_cycle.bin");
+    assert_tz(&ro, rt_ino, "remount trunc_zero.bin");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn chunked_shrink_snapshot_extend_snapshot_and_concurrent_seal() {
+    let tmp = temp_dir("chunked-shrink-snap-seal");
+    let cas = setup_cas(&tmp);
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let cs_u64 = cs as u64;
+    let init_size = cs_u64 * 4; // 16 MiB
+
+    let c0_id = cas.put_blob_bytes_local(&vec![0x11u8; cs]).unwrap();
+    let c1_id = cas.put_blob_bytes_local(&vec![0x22u8; cs]).unwrap();
+    let c2_id = cas.put_blob_bytes_local(&vec![0x33u8; cs]).unwrap();
+    let c3_id = cas.put_blob_bytes_local(&vec![0x44u8; cs]).unwrap();
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0_id, c1_id, c2_id, c3_id])
+            .unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_chunked(b"two_snap.bin".to_vec(), 0o644, init_size, 1, ext_id),
+            DirEntryInput::file_chunked(b"sealed.bin".to_vec(), 0o644, init_size, 1, ext_id),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-snap-seal".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Part A: Shrink -> SNAPSHOT #1 -> extend -> SNAPSHOT #2.
+    let (ts_ino, _) = mnt.lookup(ROOT_INO, b"two_snap.bin").unwrap();
+    let five_mib = 5 * 1024 * 1024u64;
+    let twelve_mib = 12 * 1024 * 1024u64;
+
+    mnt.setattr(ts_ino, None, Some(five_mib), None).unwrap();
+    let snap1 = mnt.snapshot(None).unwrap();
+    let ext1 =
+        verify_chunked_extent_invariants(&cas, snap1.new_root_shard_id, b"two_snap.bin", five_mib);
+    assert_eq!(ext1.chunk_count(), 2);
+    assert_eq!(ext1.chunk_id(0), c0_id);
+    assert_eq!(
+        cas.ensure_blob(ext1.chunk_id(1)).unwrap().size(),
+        1024 * 1024,
+        "truncated final chunk must be trimmed to 1 MiB in CAS"
+    );
+
+    // Extend after ADVANCE_BASE promoted to the 5 MiB ExtentShard, then SNAPSHOT #2.
+    mnt.setattr(ts_ino, None, Some(twelve_mib), None).unwrap();
+    let live_ts = mnt.read(ts_ino, 0, twelve_mib as usize + 64).unwrap();
+    assert_eq!(live_ts.len(), twelve_mib as usize);
+    assert!(live_ts[..cs].iter().all(|&b| b == 0x11));
+    assert!(live_ts[cs..five_mib as usize].iter().all(|&b| b == 0x22));
+    assert!(live_ts[five_mib as usize..].iter().all(|&b| b == 0));
+
+    let snap2 = mnt.snapshot(None).unwrap();
+    let ext2 = verify_chunked_extent_invariants(
+        &cas,
+        snap2.new_root_shard_id,
+        b"two_snap.bin",
+        twelve_mib,
+    );
+    assert_eq!(ext2.chunk_count(), 3);
+    assert_eq!(ext2.chunk_id(0), c0_id);
+    assert_eq!(
+        cas.ensure_blob(ext2.chunk_id(1)).unwrap().size(),
+        cs_u64,
+        "extended former-final chunk 1 must be zero-padded to full 4 MiB interior chunk"
+    );
+    assert!(ext2.chunk_id(2).is_zero());
+
+    let ro2 = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-snap2-ro".into(),
+            root_shard_id: snap2.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (r2_ino, _) = ro2.lookup(ROOT_INO, b"two_snap.bin").unwrap();
+    assert_eq!(ro2.read(r2_ino, 0, twelve_mib as usize + 64).unwrap(), live_ts);
+
+    // Part B: Shrink & extend before `seal_snapshot`, then further shrink & write while `frozen`
+    // is in-flight before `materialize_snapshot` + `advance_base`.
+    let (sl_ino, _) = mnt.lookup(ROOT_INO, b"sealed.bin").unwrap();
+    let six_mib = 6 * 1024 * 1024u64;
+    let ten_mib = 10 * 1024 * 1024u64;
+    let two_mib = 2 * 1024 * 1024u64;
+    let nine_mib = 9 * 1024 * 1024u64;
+
+    mnt.setattr(sl_ino, None, Some(six_mib), None).unwrap();
+    mnt.setattr(sl_ino, None, Some(ten_mib), None).unwrap();
+
+    let frozen = mnt.seal_snapshot().unwrap();
+
+    // Post-seal shrink + write past new EOF while `frozen` is unmaterialized!
+    let post_marker = b"POST_SEAL";
+    mnt.setattr(sl_ino, None, Some(two_mib), None).unwrap();
+    mnt.write(sl_ino, nine_mib, post_marker).unwrap();
+    let post_size = nine_mib + post_marker.len() as u64;
+
+    let plan = materialize_snapshot(&cas, &frozen).unwrap();
+    let sealed_root = plan.new_base_root;
+    assert!(mnt.advance_base(plan).unwrap());
+
+    // Sealed snapshot must contain strictly the pre-seal state (6 MiB valid + 4 MiB zeros).
+    let sealed_ext =
+        verify_chunked_extent_invariants(&cas, sealed_root, b"sealed.bin", ten_mib);
+    assert_eq!(sealed_ext.chunk_id(0), c0_id);
+    assert!(sealed_ext.chunk_id(2).is_zero());
+
+    let ro_sealed = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-sealed-ro".into(),
+            root_shard_id: sealed_root,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (rsl_ino, _) = ro_sealed.lookup(ROOT_INO, b"sealed.bin").unwrap();
+    let sealed_data = ro_sealed.read(rsl_ino, 0, ten_mib as usize + 64).unwrap();
+    assert_eq!(sealed_data.len(), ten_mib as usize);
+    assert!(sealed_data[..cs].iter().all(|&b| b == 0x11));
+    assert!(sealed_data[cs..six_mib as usize].iter().all(|&b| b == 0x22));
+    assert!(sealed_data[six_mib as usize..].iter().all(|&b| b == 0));
+
+    // Live mount must still reflect the post-seal shrink + write (advance_base must not clobber it).
+    let live_post = mnt.read(sl_ino, 0, post_size as usize + 64).unwrap();
+    assert_eq!(live_post.len(), post_size as usize);
+    assert!(live_post[..two_mib as usize].iter().all(|&b| b == 0x11));
+    assert!(live_post[two_mib as usize..nine_mib as usize].iter().all(|&b| b == 0));
+    assert_eq!(&live_post[nine_mib as usize..], post_marker);
+
+    // Next snapshot must persist the post-seal state cleanly with chunk 1 as Hash256::ZERO.
+    let snap3 = mnt.snapshot(None).unwrap();
+    let ext3 = verify_chunked_extent_invariants(
+        &cas,
+        snap3.new_root_shard_id,
+        b"sealed.bin",
+        post_size,
+    );
+    assert!(ext3.chunk_id(1).is_zero());
+
+    let ro3 = MountInstance::new(
+        MountConfig {
+            mount_id: "ch-sealed-post-ro".into(),
+            root_shard_id: snap3.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (r3_ino, _) = ro3.lookup(ROOT_INO, b"sealed.bin").unwrap();
+    assert_eq!(ro3.read(r3_ino, 0, post_size as usize + 64).unwrap(), live_post);
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -862,12 +862,9 @@ pub fn read_tree_entry_bytes(
                 let start = out.len();
                 out.resize(start + want, 0u8);
                 let n = read_full_at(fd.file(), &mut out[start..start + want], 0)?;
-                out.truncate(start + n);
                 bytes_from_blobs += n as u64;
-                remaining = remaining.saturating_sub(n);
-                if n < want {
-                    break;
-                }
+                // Keep any unwritten tail inside a short chunk zero-filled, matching `MountInstance::read`.
+                remaining -= want;
             }
         }
         return Ok((out, truncated, blobs_opened, bytes_from_blobs));

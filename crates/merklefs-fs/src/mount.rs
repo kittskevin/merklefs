@@ -477,6 +477,7 @@ impl MountInstance {
                             base_extent: ext,
                             dirty_chunks: HashMap::new(),
                             logical_size: entry_ref.size,
+                            base_valid_len: entry_ref.size,
                         }
                     } else {
                         FileBacking::BaseBlob {
@@ -920,6 +921,7 @@ impl MountInstance {
                 base_extent,
                 dirty_chunks,
                 logical_size,
+                base_valid_len,
             } => {
                 if offset >= logical_size {
                     return Ok(Vec::new());
@@ -943,15 +945,25 @@ impl MountInstance {
                             out[done + n..done + take].fill(0);
                         }
                     } else if chunk_idx < base_extent.chunk_count() {
-                        let cid = base_extent.chunk_id(chunk_idx);
-                        if cid.is_zero() {
+                        let chunk_start = (chunk_idx as u64) * cs;
+                        let valid_in_chunk = base_valid_len.saturating_sub(chunk_start).min(cs);
+                        if in_chunk_off >= valid_in_chunk {
                             out[done..done + take].fill(0);
                         } else {
-                            let cas_fd = self.cas.ensure_blob(cid)?;
-                            let n =
-                                read_full_at(cas_fd.file(), &mut out[done..done + take], in_chunk_off)?;
-                            if n < take {
-                                out[done + n..done + take].fill(0);
+                            let readable = ((valid_in_chunk - in_chunk_off) as usize).min(take);
+                            let cid = base_extent.chunk_id(chunk_idx);
+                            if cid.is_zero() {
+                                out[done..done + take].fill(0);
+                            } else {
+                                let cas_fd = self.cas.ensure_blob(cid)?;
+                                let n = read_full_at(
+                                    cas_fd.file(),
+                                    &mut out[done..done + readable],
+                                    in_chunk_off,
+                                )?;
+                                if n < take {
+                                    out[done + n..done + take].fill(0);
+                                }
                             }
                         }
                     } else {
@@ -1128,43 +1140,60 @@ impl MountInstance {
         base_extent: &Arc<merklefs_format::ValidatedExtent>,
         chunk_idx: u32,
     ) -> Result<Arc<File>, FsError> {
-        {
+        let base_valid_len = {
             let g = self.inner.read();
-            if let Some(InodeRecord {
-                state:
-                    InodeState::File {
-                        backing:
-                            FileBacking::Chunked {
-                                base_extent: cur_extent,
-                                dirty_chunks,
-                                ..
-                            },
+            let Some(rec) = g.inodes.get(&ino) else {
+                return Err(FsError::NotFound);
+            };
+            if let InodeState::File {
+                backing:
+                    FileBacking::Chunked {
+                        base_extent: cur_extent,
+                        dirty_chunks,
+                        base_valid_len,
                         ..
                     },
                 ..
-            }) = g.inodes.get(&ino)
+            } = &rec.state
             {
-                if Arc::ptr_eq(cur_extent, base_extent) {
-                    if let Some((f, _)) = dirty_chunks.get(&chunk_idx) {
-                        return Ok(Arc::clone(f));
-                    }
+                if !Arc::ptr_eq(cur_extent, base_extent) {
+                    return Err(FsError::Busy("chunked extent changed concurrently"));
                 }
+                if let Some((f, _)) = dirty_chunks.get(&chunk_idx) {
+                    return Ok(Arc::clone(f));
+                }
+                *base_valid_len
+            } else {
+                return Err(FsError::InvalidArg("expected chunked file"));
             }
-        }
+        };
 
-        // Copy up only this single 4 MiB chunk outside the mount lock!
-        let (file, path) = if (chunk_idx as usize) < base_extent.chunk_count() {
+        // Copy up only the valid (non-truncated) portion of this single chunk outside the mount lock!
+        let cs = base_extent.chunk_size() as u64;
+        let chunk_start = (chunk_idx as u64) * cs;
+        let valid_base_bytes = base_valid_len.saturating_sub(chunk_start).min(cs);
+
+        let (file, path) = if (chunk_idx as usize) < base_extent.chunk_count()
+            && valid_base_bytes > 0
+        {
             let cid = base_extent.chunk_id(chunk_idx as usize);
-            let clen = base_extent.chunk_len(chunk_idx as usize) as u64;
+            let clen = (base_extent.chunk_len(chunk_idx as usize) as u64).min(valid_base_bytes);
             if cid.is_zero() {
                 let (f, p, _) = self.scratch.create_empty("chunk", ino)?;
-                f.set_len(clen)?;
                 (f, p)
             } else {
                 let cas_fd = self.cas.ensure_blob(cid)?;
                 let (f, p, _, reflinked) =
                     self.scratch
                         .clone_from_file("chunk", ino, cas_fd.file(), clen)?;
+                // `FICLONE` clones the full source file regardless of `clen`; trim truncated tail.
+                if clen < cas_fd.size() {
+                    if let Err(e) = f.set_len(clen) {
+                        drop(f);
+                        self.scratch.remove_scratch_file(&p);
+                        return Err(FsError::Io(e));
+                    }
+                }
                 if reflinked {
                     self.cow_reflinks.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -1530,7 +1559,8 @@ impl MountInstance {
                         continue;
                     };
                     let cs = base_extent.chunk_size() as u64;
-                    let keep_chunks = new_size.div_ceil(cs) as u32;
+                    let keep_chunks = u32::try_from(new_size.div_ceil(cs))
+                        .map_err(|_| FsError::InvalidArg("chunked file size exceeds u32 chunk count"))?;
                     let last_idx = keep_chunks - 1;
                     let tail_len = new_size - (last_idx as u64) * cs;
 
@@ -1552,7 +1582,9 @@ impl MountInstance {
                         }
                     };
                     if let Some(cf) = tail_chunk_to_shrink {
-                        cf.set_len(tail_len)?;
+                        if cf.metadata()?.len() > tail_len {
+                            cf.set_len(tail_len)?;
+                        }
                     }
 
                     let mut removed_paths = Vec::new();
@@ -1565,6 +1597,7 @@ impl MountInstance {
                                 FileBacking::Chunked {
                                     dirty_chunks,
                                     logical_size,
+                                    base_valid_len,
                                     ..
                                 },
                             attrs,
@@ -1579,6 +1612,9 @@ impl MountInstance {
                                     false
                                 }
                             });
+                            if new_size < *base_valid_len {
+                                *base_valid_len = new_size;
+                            }
                             *logical_size = new_size;
                             attrs.size = new_size;
                             attrs.mtime_ns = now;
@@ -2161,6 +2197,7 @@ impl MountInstance {
                         base_extent,
                         dirty_chunks,
                         logical_size,
+                        base_valid_len,
                     } => {
                         let mut cloned_chunks = HashMap::with_capacity(dirty_chunks.len());
                         for (&cidx, (cf, _)) in dirty_chunks {
@@ -2173,6 +2210,7 @@ impl MountInstance {
                             base_extent: Arc::clone(base_extent),
                             dirty_chunks: cloned_chunks,
                             logical_size: *logical_size,
+                            base_valid_len: *base_valid_len,
                             attrs: live_attrs,
                         }
                     }
@@ -2280,6 +2318,7 @@ impl MountInstance {
                                         base_extent: extent,
                                         dirty_chunks: HashMap::new(),
                                         logical_size: sz,
+                                        base_valid_len: sz,
                                     },
                                     attrs,
                                     meta_dirty: false,

@@ -6,7 +6,9 @@
 //! - Produces a `RebasePlan` for atomic `ADVANCE_BASE` that preserves exact `st_ino`.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 
 use merklefs_cas::CasStore;
 use merklefs_delta::{
@@ -328,6 +330,7 @@ pub fn materialize_snapshot(
                                 base_extent,
                                 dirty_chunks,
                                 logical_size,
+                                base_valid_len,
                                 attrs,
                             } => {
                                 let mut a = *attrs;
@@ -335,14 +338,48 @@ pub fn materialize_snapshot(
                                 changed_files += 1;
 
                                 let cs = base_extent.chunk_size();
-                                let new_count = (*logical_size).div_ceil(cs as u64).max(1) as usize;
+                                let cs_u64 = cs as u64;
+                                let new_count = (*logical_size).div_ceil(cs_u64).max(1) as usize;
                                 let mut chunk_ids = Vec::with_capacity(new_count);
                                 for idx in 0..new_count {
+                                    let chunk_start = (idx as u64) * cs_u64;
+                                    let expected_chunk_len = (*logical_size - chunk_start).min(cs_u64);
                                     if let Some((chunk_file, _)) = dirty_chunks.get(&(idx as u32)) {
-                                        let (cid, _) = cas.put_blob_from_file_local(chunk_file)?;
+                                        let actual_len = chunk_file.metadata()?.len();
+                                        let copy_len = actual_len.min(expected_chunk_len);
+                                        let cid = publish_normalized_chunk(
+                                            cas,
+                                            chunk_file,
+                                            copy_len,
+                                            expected_chunk_len,
+                                        )?;
                                         chunk_ids.push(cid);
                                     } else if idx < base_extent.chunk_count() {
-                                        chunk_ids.push(base_extent.chunk_id(idx));
+                                        let valid_base_in_chunk = (*base_valid_len)
+                                            .saturating_sub(chunk_start)
+                                            .min(expected_chunk_len);
+                                        let base_cid = base_extent.chunk_id(idx);
+                                        if valid_base_in_chunk == 0 || base_cid.is_zero() {
+                                            chunk_ids.push(Hash256::ZERO);
+                                        } else {
+                                            let orig_chunk_len = base_extent.chunk_len(idx) as u64;
+                                            if valid_base_in_chunk == orig_chunk_len
+                                                && orig_chunk_len == expected_chunk_len
+                                            {
+                                                chunk_ids.push(base_cid);
+                                            } else {
+                                                let cas_fd = cas.ensure_blob(base_cid)?;
+                                                let copy_len =
+                                                    valid_base_in_chunk.min(cas_fd.size());
+                                                let cid = publish_normalized_chunk(
+                                                    cas,
+                                                    cas_fd.file(),
+                                                    copy_len,
+                                                    expected_chunk_len,
+                                                )?;
+                                                chunk_ids.push(cid);
+                                            }
+                                        }
                                     } else {
                                         chunk_ids.push(Hash256::ZERO);
                                     }
@@ -467,6 +504,64 @@ pub(crate) fn find_inline_off(shard: &merklefs_format::ValidatedShard, entry_idx
     let raw = shard.as_bytes();
     let off = 64 + entry_idx * 64;
     u32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap())
+}
+
+fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file.read_at(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
+fn has_nonzero_bytes(file: &File, len: u64) -> std::io::Result<bool> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut pos = 0u64;
+    while pos < len {
+        let to_read = ((len - pos) as usize).min(buf.len());
+        let n = read_full_at(file, &mut buf[..to_read], pos)?;
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(true);
+        }
+        pos += n as u64;
+    }
+    Ok(false)
+}
+
+/// Publish a canonical chunk of exact length `expected_len` from the first `copy_len` bytes of
+/// `src` (zero-padding `[copy_len..expected_len)`), or `Hash256::ZERO` if all bytes are zero.
+fn publish_normalized_chunk(
+    cas: &CasStore,
+    src: &File,
+    copy_len: u64,
+    expected_len: u64,
+) -> Result<Hash256, FsError> {
+    debug_assert!(copy_len <= expected_len);
+    if copy_len == 0 {
+        return Ok(Hash256::ZERO);
+    }
+    let src_len = src.metadata()?.len();
+    if src_len == expected_len && copy_len == expected_len {
+        if !has_nonzero_bytes(src, expected_len)? {
+            return Ok(Hash256::ZERO);
+        }
+        let (cid, _) = cas.put_blob_from_file_local(src)?;
+        return Ok(cid);
+    }
+
+    let mut buf = vec![0u8; expected_len as usize];
+    let n = read_full_at(src, &mut buf[..copy_len as usize], 0)?;
+    if buf[..n].iter().all(|&b| b == 0) {
+        return Ok(Hash256::ZERO);
+    }
+    Ok(cas.put_blob_bytes_local(&buf)?)
 }
 
 // Keep `DEFAULT_CHUNK_SIZE` referenced for chunked snapshot sizing.

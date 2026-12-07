@@ -80,6 +80,9 @@ pub enum FileBacking {
         base_extent: Arc<ValidatedExtent>,
         dirty_chunks: HashMap<u32, (Arc<File>, PathBuf)>,
         logical_size: u64,
+        /// Monotonically non-increasing high-water byte offset in `base_extent` that has not
+        /// been truncated away. Any clean base byte at offset `>= base_valid_len` is `0x00`.
+        base_valid_len: u64,
     },
     /// Mutable single-file CoW scratch backing (owned `Arc<File>` so unlinked open fds stay valid).
     DirtyScratch {
