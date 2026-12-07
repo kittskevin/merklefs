@@ -17,6 +17,7 @@ use merklefs_cli::rpc::{
     recv_request, send_response, verify_peer_cred, RpcRequest, RpcResponse, DEFAULT_SOCK_PATH,
     MAX_RPC_RESPONSE_PAYLOAD,
 };
+use merklefs_delta::validate_mount_id;
 use merklefs_format::Hash256;
 use merklefs_fs::{ingest_dir, MountConfig, MountInstance};
 use merklefs_fuse::{mount_merklefs, FuseMountHandle, FuseMountOptions, FuseTransportMode};
@@ -53,15 +54,29 @@ impl DaemonState {
         read_only: bool,
         strict_posix: bool,
     ) -> Result<serde_json::Value, String> {
+        if let Some(ref explicit_id) = mount_id {
+            validate_mount_id(explicit_id).map_err(|e| format!("invalid mount_id: {e}"))?;
+        }
         let root_id = Hash256::from_hex(root_hex).map_err(|e| e.to_string())?;
-        let id = mount_id.unwrap_or_else(|| {
-            format!("mnt-{}", self.next_mount_seq.fetch_add(1, Ordering::Relaxed))
-        });
 
         let mut mounts = self.mounts.lock();
-        if mounts.contains_key(&id) {
-            return Err(format!("mount_id '{id}' already exists"));
-        }
+        let id = match mount_id {
+            Some(id) => {
+                if mounts.contains_key(&id) {
+                    return Err(format!("mount_id '{id}' already exists"));
+                }
+                id
+            }
+            None => loop {
+                let candidate = format!(
+                    "mnt-{}",
+                    self.next_mount_seq.fetch_add(1, Ordering::Relaxed)
+                );
+                if !mounts.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
+        };
 
         let mnt_path = PathBuf::from(mountpoint);
         fs::create_dir_all(&mnt_path).map_err(|e| format!("create mountpoint failed: {e}"))?;
@@ -181,10 +196,14 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             let max_bytes = max_indexed_file_bytes.unwrap_or(DEFAULT_MAX_INDEXED_FILE_BYTES);
             let target_res: Result<(Hash256, Option<Arc<FuseMountHandle>>), String> =
                 if let Some(mid) = mount_id {
-                    let handle_opt = state.mounts.lock().get(&mid).cloned();
-                    match handle_opt {
-                        Some(h) => Ok((h.mount_instance().base_root(), Some(h))),
-                        None => Err(format!("unknown mount_id '{mid}'")),
+                    if let Err(e) = validate_mount_id(&mid) {
+                        Err(format!("invalid mount_id: {e}"))
+                    } else {
+                        let handle_opt = state.mounts.lock().get(&mid).cloned();
+                        match handle_opt {
+                            Some(h) => Ok((h.mount_instance().base_root(), Some(h))),
+                            None => Err(format!("unknown mount_id '{mid}'")),
+                        }
                     }
                 } else if let Some(hex) = root_shard_id {
                     Hash256::from_hex(&hex)
@@ -223,44 +242,50 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             max_candidates,
             require_index,
         } => {
-            let handle_opt = state.mounts.lock().get(&mount_id).cloned();
-            match handle_opt {
-                Some(handle) => {
-                    let mut opts = SearchOptions::default();
-                    opts.fixed_strings = fixed_strings;
-                    opts.ignore_case = ignore_case;
-                    opts.include_binary = include_binary;
-                    opts.path_prefix = path_prefix.map(|s| s.into_bytes());
-                    if let Some(mc) = max_candidates {
-                        opts.max_candidates = mc;
-                    }
-                    opts.require_index = require_index;
-                    let engine = SearchEngine::new(Arc::clone(&state.index_cache));
-                    match engine.candidates(handle.mount_instance(), &pattern, &opts) {
-                        Ok(mut res) => {
-                            // Keep serialized payload safely below 16 MiB socket limit.
-                            while serde_json::to_vec(&res)
-                                .map(|v| v.len())
-                                .unwrap_or(usize::MAX)
-                                > MAX_RPC_RESPONSE_PAYLOAD
-                                && !res.candidates.is_empty()
-                            {
-                                let new_len = res.candidates.len() / 2;
-                                res.candidates.truncate(new_len);
-                                res.stats.truncated = true;
-                            }
-                            RpcResponse::Ok {
-                                data: serde_json::to_value(res).unwrap(),
-                            }
-                        }
-                        Err(e) => RpcResponse::Err {
-                            message: e.to_string(),
-                        },
-                    }
+            if let Err(e) = validate_mount_id(&mount_id) {
+                RpcResponse::Err {
+                    message: format!("invalid mount_id: {e}"),
                 }
-                None => RpcResponse::Err {
-                    message: format!("unknown mount_id '{mount_id}'"),
-                },
+            } else {
+                let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+                match handle_opt {
+                    Some(handle) => {
+                        let mut opts = SearchOptions::default();
+                        opts.fixed_strings = fixed_strings;
+                        opts.ignore_case = ignore_case;
+                        opts.include_binary = include_binary;
+                        opts.path_prefix = path_prefix.map(|s| s.into_bytes());
+                        if let Some(mc) = max_candidates {
+                            opts.max_candidates = mc;
+                        }
+                        opts.require_index = require_index;
+                        let engine = SearchEngine::new(Arc::clone(&state.index_cache));
+                        match engine.candidates(handle.mount_instance(), &pattern, &opts) {
+                            Ok(mut res) => {
+                                // Keep serialized payload safely below 16 MiB socket limit.
+                                while serde_json::to_vec(&res)
+                                    .map(|v| v.len())
+                                    .unwrap_or(usize::MAX)
+                                    > MAX_RPC_RESPONSE_PAYLOAD
+                                    && !res.candidates.is_empty()
+                                {
+                                    let new_len = res.candidates.len() / 2;
+                                    res.candidates.truncate(new_len);
+                                    res.stats.truncated = true;
+                                }
+                                RpcResponse::Ok {
+                                    data: serde_json::to_value(res).unwrap(),
+                                }
+                            }
+                            Err(e) => RpcResponse::Err {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    None => RpcResponse::Err {
+                        message: format!("unknown mount_id '{mount_id}'"),
+                    },
+                }
             }
         }
         RpcRequest::Grep {
@@ -274,46 +299,52 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             max_hydrate_bytes,
             require_index,
         } => {
-            let handle_opt = state.mounts.lock().get(&mount_id).cloned();
-            match handle_opt {
-                Some(handle) => {
-                    let mut opts = SearchOptions::default();
-                    opts.fixed_strings = fixed_strings;
-                    opts.ignore_case = ignore_case;
-                    opts.include_binary = include_binary;
-                    opts.path_prefix = path_prefix.map(|s| s.into_bytes());
-                    if let Some(mm) = max_matches {
-                        opts.max_matches = mm;
-                    }
-                    if let Some(mb) = max_hydrate_bytes {
-                        opts.max_hydrate_bytes = mb;
-                    }
-                    opts.require_index = require_index;
-                    let engine = SearchEngine::new(Arc::clone(&state.index_cache));
-                    match engine.grep(handle.mount_instance(), &pattern, &opts) {
-                        Ok(mut res) => {
-                            while serde_json::to_vec(&res)
-                                .map(|v| v.len())
-                                .unwrap_or(usize::MAX)
-                                > MAX_RPC_RESPONSE_PAYLOAD
-                                && !res.matches.is_empty()
-                            {
-                                let new_len = res.matches.len() / 2;
-                                res.matches.truncate(new_len);
-                                res.stats.truncated = true;
-                            }
-                            RpcResponse::Ok {
-                                data: serde_json::to_value(res).unwrap(),
-                            }
-                        }
-                        Err(e) => RpcResponse::Err {
-                            message: e.to_string(),
-                        },
-                    }
+            if let Err(e) = validate_mount_id(&mount_id) {
+                RpcResponse::Err {
+                    message: format!("invalid mount_id: {e}"),
                 }
-                None => RpcResponse::Err {
-                    message: format!("unknown mount_id '{mount_id}'"),
-                },
+            } else {
+                let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+                match handle_opt {
+                    Some(handle) => {
+                        let mut opts = SearchOptions::default();
+                        opts.fixed_strings = fixed_strings;
+                        opts.ignore_case = ignore_case;
+                        opts.include_binary = include_binary;
+                        opts.path_prefix = path_prefix.map(|s| s.into_bytes());
+                        if let Some(mm) = max_matches {
+                            opts.max_matches = mm;
+                        }
+                        if let Some(mb) = max_hydrate_bytes {
+                            opts.max_hydrate_bytes = mb;
+                        }
+                        opts.require_index = require_index;
+                        let engine = SearchEngine::new(Arc::clone(&state.index_cache));
+                        match engine.grep(handle.mount_instance(), &pattern, &opts) {
+                            Ok(mut res) => {
+                                while serde_json::to_vec(&res)
+                                    .map(|v| v.len())
+                                    .unwrap_or(usize::MAX)
+                                    > MAX_RPC_RESPONSE_PAYLOAD
+                                    && !res.matches.is_empty()
+                                {
+                                    let new_len = res.matches.len() / 2;
+                                    res.matches.truncate(new_len);
+                                    res.stats.truncated = true;
+                                }
+                                RpcResponse::Ok {
+                                    data: serde_json::to_value(res).unwrap(),
+                                }
+                            }
+                            Err(e) => RpcResponse::Err {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    None => RpcResponse::Err {
+                        message: format!("unknown mount_id '{mount_id}'"),
+                    },
+                }
             }
         }
         RpcRequest::Mount {
@@ -337,17 +368,23 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             Err(message) => RpcResponse::Err { message },
         },
         RpcRequest::Unmount { mount_id } => {
-            let removed = state.mounts.lock().remove(&mount_id);
-            match removed {
-                Some(handle) => {
-                    drop(handle);
-                    RpcResponse::Ok {
-                        data: json!({ "unmounted": mount_id }),
-                    }
+            if let Err(e) = validate_mount_id(&mount_id) {
+                RpcResponse::Err {
+                    message: format!("invalid mount_id: {e}"),
                 }
-                None => RpcResponse::Err {
-                    message: format!("unknown mount_id '{mount_id}'"),
-                },
+            } else {
+                let removed = state.mounts.lock().remove(&mount_id);
+                match removed {
+                    Some(handle) => {
+                        drop(handle);
+                        RpcResponse::Ok {
+                            data: json!({ "unmounted": mount_id }),
+                        }
+                    }
+                    None => RpcResponse::Err {
+                        message: format!("unknown mount_id '{mount_id}'"),
+                    },
+                }
             }
         }
         RpcRequest::Snapshot {
@@ -355,98 +392,65 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             pin_name,
             push,
         } => {
-            let inst_opt = state
-                .mounts
-                .lock()
-                .get(&mount_id)
-                .map(|h| Arc::clone(h.mount_instance()));
-            match inst_opt {
-                Some(inst) => match inst.snapshot(pin_name.as_deref()) {
-                    Ok(res) => {
-                        let push_info = if push {
-                            match &state.remote {
-                                Some(rpc) => match rpc.push_tree_delta(
-                                    &state.cas,
-                                    res.new_root_shard_id,
-                                    pin_name.as_deref(),
-                                ) {
-                                    Ok(ps) => Some(json!({
-                                        "pruned_subtrees": ps.pruned_subtrees,
-                                        "blobs_uploaded": ps.blobs_uploaded,
-                                        "extents_uploaded": ps.extents_uploaded,
-                                        "shards_uploaded": ps.shards_uploaded,
-                                        "bytes_uploaded": ps.bytes_uploaded,
-                                    })),
-                                    Err(e) => {
+            if let Err(e) = validate_mount_id(&mount_id) {
+                RpcResponse::Err {
+                    message: format!("invalid mount_id: {e}"),
+                }
+            } else {
+                let inst_opt = state
+                    .mounts
+                    .lock()
+                    .get(&mount_id)
+                    .map(|h| Arc::clone(h.mount_instance()));
+                match inst_opt {
+                    Some(inst) => match inst.snapshot(pin_name.as_deref()) {
+                        Ok(res) => {
+                            let push_info = if push {
+                                match &state.remote {
+                                    Some(rpc) => match rpc.push_tree_delta(
+                                        &state.cas,
+                                        res.new_root_shard_id,
+                                        pin_name.as_deref(),
+                                    ) {
+                                        Ok(ps) => Some(json!({
+                                            "pruned_subtrees": ps.pruned_subtrees,
+                                            "blobs_uploaded": ps.blobs_uploaded,
+                                            "extents_uploaded": ps.extents_uploaded,
+                                            "shards_uploaded": ps.shards_uploaded,
+                                            "bytes_uploaded": ps.bytes_uploaded,
+                                        })),
+                                        Err(e) => {
+                                            let _ = send_response(
+                                                &mut stream,
+                                                &RpcResponse::Err {
+                                                    message: format!("snapshot push failed: {e}"),
+                                                },
+                                            );
+                                            return;
+                                        }
+                                    },
+                                    None => {
                                         let _ = send_response(
                                             &mut stream,
                                             &RpcResponse::Err {
-                                                message: format!("snapshot push failed: {e}"),
+                                                message: "--push requires merklefsd --remote".into(),
                                             },
                                         );
                                         return;
                                     }
-                                },
-                                None => {
-                                    let _ = send_response(
-                                        &mut stream,
-                                        &RpcResponse::Err {
-                                            message: "--push requires merklefsd --remote".into(),
-                                        },
-                                    );
-                                    return;
                                 }
-                            }
-                        } else {
-                            None
-                        };
-                        RpcResponse::Ok {
-                            data: json!({
-                                "mount_id": mount_id,
-                                "new_root_shard_id": res.new_root_shard_id.to_hex(),
-                                "seal_us": res.seal_us,
-                                "materialize_us": res.materialize_us,
-                                "advance_us": res.advance_us,
-                                "changed_files": res.changed_files,
-                                "push": push_info,
-                            }),
-                        }
-                    }
-                    Err(e) => RpcResponse::Err {
-                        message: e.to_string(),
-                    },
-                },
-                None => RpcResponse::Err {
-                    message: format!("unknown mount_id '{mount_id}'"),
-                },
-            }
-        }
-        RpcRequest::SwapSubtree {
-            mount_id,
-            rel_path,
-            new_shard_id,
-        } => match Hash256::from_hex(&new_shard_id) {
-            Err(e) => RpcResponse::Err {
-                message: e.to_string(),
-            },
-            Ok(shard_id) => {
-                let comps: Vec<&[u8]> = rel_path
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.as_bytes())
-                    .collect();
-                // Clone Arc and drop global mounts lock BEFORE swap_subtree (may fault remotely!).
-                let handle_opt = state.mounts.lock().get(&mount_id).cloned();
-                match handle_opt {
-                    Some(handle) => match handle.mount_instance().swap_subtree(&comps, shard_id) {
-                        Ok(sw) => {
-                            handle.notify_inval_entry_and_parent_sync(sw.parent_ino, sw.leaf_name);
+                            } else {
+                                None
+                            };
                             RpcResponse::Ok {
                                 data: json!({
                                     "mount_id": mount_id,
-                                    "rel_path": rel_path,
-                                    "new_shard_id": shard_id.to_hex(),
-                                    "new_subtree_ino": sw.new_subtree_ino,
+                                    "new_root_shard_id": res.new_root_shard_id.to_hex(),
+                                    "seal_us": res.seal_us,
+                                    "materialize_us": res.materialize_us,
+                                    "advance_us": res.advance_us,
+                                    "changed_files": res.changed_files,
+                                    "push": push_info,
                                 }),
                             }
                         }
@@ -459,7 +463,59 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
                     },
                 }
             }
-        },
+        }
+        RpcRequest::SwapSubtree {
+            mount_id,
+            rel_path,
+            new_shard_id,
+        } => {
+            if let Err(e) = validate_mount_id(&mount_id) {
+                RpcResponse::Err {
+                    message: format!("invalid mount_id: {e}"),
+                }
+            } else {
+                match Hash256::from_hex(&new_shard_id) {
+                    Err(e) => RpcResponse::Err {
+                        message: e.to_string(),
+                    },
+                    Ok(shard_id) => {
+                        let comps: Vec<&[u8]> = rel_path
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.as_bytes())
+                            .collect();
+                        // Clone Arc and drop global mounts lock BEFORE swap_subtree (may fault remotely!).
+                        let handle_opt = state.mounts.lock().get(&mount_id).cloned();
+                        match handle_opt {
+                            Some(handle) => {
+                                match handle.mount_instance().swap_subtree(&comps, shard_id) {
+                                    Ok(sw) => {
+                                        handle.notify_inval_entry_and_parent_sync(
+                                            sw.parent_ino,
+                                            sw.leaf_name,
+                                        );
+                                        RpcResponse::Ok {
+                                            data: json!({
+                                                "mount_id": mount_id,
+                                                "rel_path": rel_path,
+                                                "new_shard_id": shard_id.to_hex(),
+                                                "new_subtree_ino": sw.new_subtree_ino,
+                                            }),
+                                        }
+                                    }
+                                    Err(e) => RpcResponse::Err {
+                                        message: e.to_string(),
+                                    },
+                                }
+                            }
+                            None => RpcResponse::Err {
+                                message: format!("unknown mount_id '{mount_id}'"),
+                            },
+                        }
+                    }
+                }
+            }
+        }
         RpcRequest::Prehydrate { shard_id, depth } => match Hash256::from_hex(&shard_id) {
             Ok(id) => {
                 let queued = state.prehydrator.enqueue(id, depth);
@@ -472,6 +528,17 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
             },
         },
         RpcRequest::Stats { mount_id } => {
+            if let Some(ref mid) = mount_id {
+                if let Err(e) = validate_mount_id(mid) {
+                    let _ = send_response(
+                        &mut stream,
+                        &RpcResponse::Err {
+                            message: format!("invalid mount_id: {e}"),
+                        },
+                    );
+                    return;
+                }
+            }
             let cs = state.cas.stats();
             let mounts = state.mounts.lock();
             let mount_list: Vec<serde_json::Value> = mounts
@@ -671,4 +738,76 @@ fn main() {
         drop(handle);
     }
     let _ = fs::remove_file(&sock_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "merklefsd-test-{tag}-{}-{ns}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn daemon_mount_inner_rejects_traversal_and_option_injection_mount_ids() {
+        let base = test_temp_dir("mount-id");
+        let cas_dir = base.join("cas");
+        let scratch_dir = base.join("scratch");
+        let escape_dir = base.join("escape");
+        let mnt_dir = base.join("should-not-be-created");
+        fs::create_dir_all(&scratch_dir).unwrap();
+        fs::create_dir_all(&escape_dir).unwrap();
+        fs::write(scratch_dir.join("live.txt"), b"keep").unwrap();
+        fs::write(escape_dir.join("outside.txt"), b"outside").unwrap();
+
+        let cas = CasStore::open(CasConfig::new(&cas_dir), Arc::new(NoopFetcher)).unwrap();
+        let prehydrator = Prehydrator::start(Arc::clone(&cas), 1);
+        let state = DaemonState {
+            cas,
+            remote: None,
+            index_cache: TrigramIndexCache::new(),
+            default_transport: FuseTransportMode::IoUring,
+            prehydrator,
+            scratch_root: scratch_dir.clone(),
+            mounts: Mutex::new(HashMap::new()),
+            next_mount_seq: AtomicU64::new(1),
+        };
+
+        let zero_hex = Hash256::ZERO.to_hex();
+        let mnt_str = mnt_dir.to_string_lossy().into_owned();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "/tmp/evil",
+            "x,allow_other",
+            "bad/id",
+            "bad\\id",
+            "bad id",
+        ] {
+            let err = state
+                .mount_inner(&zero_hex, &mnt_str, Some(bad.to_string()), false, false)
+                .unwrap_err();
+            assert!(
+                err.contains("invalid mount_id"),
+                "expected invalid mount_id error for {bad:?}, got: {err}"
+            );
+        }
+
+        assert!(!mnt_dir.exists(), "invalid mount_id must not create mountpoint");
+        assert_eq!(fs::read(scratch_dir.join("live.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(escape_dir.join("outside.txt")).unwrap(), b"outside");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

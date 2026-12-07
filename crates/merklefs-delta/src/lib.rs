@@ -8,7 +8,7 @@ pub mod scratch;
 pub mod types;
 
 pub use layer::{DeltaEntry, DeltaLayer, FrozenInode, FrozenLayer, PromotedFileTarget, RebasePlan};
-pub use scratch::ScratchManager;
+pub use scratch::{validate_mount_id, ScratchManager, MAX_MOUNT_ID_LEN};
 pub use types::{
     FileBacking, InodeAttrs, InodeId, InodeRecord, InodeState, ROOT_INO, SYNTHETIC_INO_BIT,
 };
