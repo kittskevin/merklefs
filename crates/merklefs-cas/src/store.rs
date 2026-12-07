@@ -590,6 +590,20 @@ impl CasStore {
     /// (zero data copy on XFS/btrfs) or `copy_file_range`, streaming BLAKE3 verification,
     /// `fdatasync`, `RENAME_NOREPLACE`, and directory `fsync`.
     pub fn put_blob_from_file_local(&self, src: &File) -> Result<(Hash256, u64), CasError> {
+        self.put_blob_from_file_local_inner(src, false)
+    }
+
+    /// Single-pass variant of `put_blob_from_file_local` that returns `(Hash256::ZERO, len)`
+    /// without publishing a CAS blob if every byte in the file is `0x00` (sparse hole).
+    pub fn put_blob_from_file_local_or_zero(&self, src: &File) -> Result<(Hash256, u64), CasError> {
+        self.put_blob_from_file_local_inner(src, true)
+    }
+
+    fn put_blob_from_file_local_inner(
+        &self,
+        src: &File,
+        skip_if_all_zero: bool,
+    ) -> Result<(Hash256, u64), CasError> {
         let len = src.metadata()?.len();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
@@ -608,18 +622,28 @@ impl CasStore {
             return Err(CasError::Io(e));
         }
 
-        // Compute streaming domain-separated BLAKE3 from the staged copy.
+        // Hash the exact staged length (also guards against a source that grew before FICLONE).
+        let actual_len = dst.metadata()?.len();
         let mut hasher = DomainHasher::new(Domain::Blob);
         let mut buf = [0u8; 64 * 1024];
         let mut pos = 0u64;
-        while pos < len {
-            let to_read = ((len - pos) as usize).min(buf.len());
+        let mut all_zero = skip_if_all_zero;
+        while pos < actual_len {
+            let to_read = ((actual_len - pos) as usize).min(buf.len());
             let n = pread_exact_or_eof(&dst, &mut buf[..to_read], pos)?;
             if n == 0 {
                 break;
             }
+            if all_zero && buf[..n].iter().any(|&b| b != 0) {
+                all_zero = false;
+            }
             hasher.update(&buf[..n]);
             pos += n as u64;
+        }
+        if all_zero {
+            drop(dst);
+            let _ = fs::remove_file(&tmp_path);
+            return Ok((Hash256::ZERO, actual_len));
         }
         let id = hasher.finalize();
 
@@ -630,7 +654,7 @@ impl CasStore {
         drop(dst);
 
         self.commit_staged(&tmp_path, ObjectKind::Blob, id, true)?;
-        Ok((id, len))
+        Ok((id, actual_len))
     }
 
     fn write_and_publish_bytes(

@@ -1461,19 +1461,22 @@ fn chunked_shrink_then_write_past_eof_multi_cycle_and_truncate_zero() {
     assert_gap(&mnt, gap_ino, "live gap_write.bin");
 
     // Subtest B: Multiple shrink/extend cycles:
-    // 16 MiB -> shrink to 5 MiB -> extend to 10 MiB -> write at 9 MiB -> shrink to 2 MiB -> write at 9 MiB.
+    // 16 MiB -> shrink to 5 MiB -> extend to 10 MiB -> write STALE_MID at 9 MiB ->
+    // shrink to 2 MiB -> write FRESH_END past 9 MiB so the STALE_MID region stays in the gap
+    // and must read back as zeros!
     let (mc_ino, _) = mnt.lookup(ROOT_INO, b"multi_cycle.bin").unwrap();
     let five_mib = 5 * 1024 * 1024u64;
     let ten_mib = 10 * 1024 * 1024u64;
     let nine_mib = 9 * 1024 * 1024u64;
+    let fresh_off = nine_mib + 4096;
     let two_mib = 2 * 1024 * 1024u64;
     mnt.setattr(mc_ino, None, Some(five_mib), None).unwrap();
     mnt.setattr(mc_ino, None, Some(ten_mib), None).unwrap();
     mnt.write(mc_ino, nine_mib, b"STALE_MID").unwrap();
     mnt.setattr(mc_ino, None, Some(two_mib), None).unwrap();
     let fresh_end = b"FRESH_END";
-    mnt.write(mc_ino, nine_mib, fresh_end).unwrap();
-    let expected_mc_size = nine_mib + fresh_end.len() as u64;
+    mnt.write(mc_ino, fresh_off, fresh_end).unwrap();
+    let expected_mc_size = fresh_off + fresh_end.len() as u64;
 
     let assert_mc = |m: &MountInstance, ino: u64, label: &str| {
         let data = m.read(ino, 0, expected_mc_size as usize + 64).unwrap();
@@ -1483,14 +1486,29 @@ fn chunked_shrink_then_write_past_eof_multi_cycle_and_truncate_zero() {
             "{label}: prefix [0..2MiB)"
         );
         assert!(
-            data[two_mib as usize..nine_mib as usize]
+            data[two_mib as usize..fresh_off as usize]
                 .iter()
                 .all(|&b| b == 0),
-            "{label}: gap [2MiB..9MiB) must be all zeros"
+            "{label}: gap [2MiB..fresh_off) including former STALE_MID offset must be all zeros"
         );
-        assert_eq!(&data[nine_mib as usize..], fresh_end, "{label}: fresh_end");
+        assert_eq!(&data[fresh_off as usize..], fresh_end, "{label}: fresh_end");
     };
     assert_mc(&mnt, mc_ino, "live multi_cycle.bin");
+
+    // Verify oversized chunked truncate & write (including 2^32 * cs wraparound offset) fail
+    // with EFBIG (FsError::FileTooLarge) without mutating chunk 0 or logical size!
+    let max_extent_bytes =
+        (merklefs_format::MAX_EXTENT_CHUNKS as u64) * (DEFAULT_CHUNK_SIZE as u64);
+    let err_trunc = mnt
+        .setattr(mc_ino, None, Some(max_extent_bytes + 1), None)
+        .unwrap_err();
+    assert_eq!(err_trunc.to_errno(), libc::EFBIG);
+    let err_write = mnt.write(mc_ino, max_extent_bytes, b"X").unwrap_err();
+    assert_eq!(err_write.to_errno(), libc::EFBIG);
+    let wrap_off = (1u64 << 32) * (DEFAULT_CHUNK_SIZE as u64);
+    let err_wrap = mnt.write(mc_ino, wrap_off, b"WRAP").unwrap_err();
+    assert_eq!(err_wrap.to_errno(), libc::EFBIG);
+    assert_mc(&mnt, mc_ino, "after rejected EFBIG ops");
 
     // Subtest C: truncate(0) on chunked file -> extend -> write past EOF.
     let (tz_ino, _) = mnt.lookup(ROOT_INO, b"trunc_zero.bin").unwrap();

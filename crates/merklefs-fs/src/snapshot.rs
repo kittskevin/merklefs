@@ -17,7 +17,7 @@ use merklefs_delta::{
 };
 use merklefs_format::{
     build_prolly_dir, lookup_prolly_dir, update_prolly_dir, DirEntryInput, ExtentShardBuilder,
-    Hash256, CHUNK_THRESHOLD_BYTES, DEFAULT_CHUNK_SIZE, INLINE_MAX_BYTES,
+    Hash256, CHUNK_THRESHOLD_BYTES, DEFAULT_CHUNK_SIZE, INLINE_MAX_BYTES, MAX_EXTENT_CHUNKS,
 };
 
 use crate::error::FsError;
@@ -339,7 +339,11 @@ pub fn materialize_snapshot(
 
                                 let cs = base_extent.chunk_size();
                                 let cs_u64 = cs as u64;
-                                let new_count = (*logical_size).div_ceil(cs_u64).max(1) as usize;
+                                let new_count_u64 = (*logical_size).div_ceil(cs_u64).max(1);
+                                if new_count_u64 > MAX_EXTENT_CHUNKS as u64 {
+                                    return Err(FsError::FileTooLarge);
+                                }
+                                let new_count = new_count_u64 as usize;
                                 let mut chunk_ids = Vec::with_capacity(new_count);
                                 for idx in 0..new_count {
                                     let chunk_start = (idx as u64) * cs_u64;
@@ -518,23 +522,6 @@ fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usi
     Ok(done)
 }
 
-fn has_nonzero_bytes(file: &File, len: u64) -> std::io::Result<bool> {
-    let mut buf = [0u8; 64 * 1024];
-    let mut pos = 0u64;
-    while pos < len {
-        let to_read = ((len - pos) as usize).min(buf.len());
-        let n = read_full_at(file, &mut buf[..to_read], pos)?;
-        if n == 0 {
-            break;
-        }
-        if buf[..n].iter().any(|&b| b != 0) {
-            return Ok(true);
-        }
-        pos += n as u64;
-    }
-    Ok(false)
-}
-
 /// Publish a canonical chunk of exact length `expected_len` from the first `copy_len` bytes of
 /// `src` (zero-padding `[copy_len..expected_len)`), or `Hash256::ZERO` if all bytes are zero.
 fn publish_normalized_chunk(
@@ -549,10 +536,7 @@ fn publish_normalized_chunk(
     }
     let src_len = src.metadata()?.len();
     if src_len == expected_len && copy_len == expected_len {
-        if !has_nonzero_bytes(src, expected_len)? {
-            return Ok(Hash256::ZERO);
-        }
-        let (cid, _) = cas.put_blob_from_file_local(src)?;
+        let (cid, _) = cas.put_blob_from_file_local_or_zero(src)?;
         return Ok(cid);
     }
 

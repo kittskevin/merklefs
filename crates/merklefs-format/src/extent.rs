@@ -12,6 +12,7 @@ pub const MIN_CHUNK_SIZE: u32 = 64 * 1024;
 pub const DEFAULT_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 16 * 1024 * 1024;
 pub const MAX_EXTENT_SHARD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EXTENT_CHUNKS: usize = (MAX_EXTENT_SHARD_BYTES - EXTENT_HEADER_LEN) / 32;
 
 fn compute_extent_crc(buf: &[u8]) -> u32 {
     let mut crc = crc32c::crc32c(&buf[..24]);

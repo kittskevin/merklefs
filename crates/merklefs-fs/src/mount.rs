@@ -17,7 +17,7 @@ use merklefs_delta::{
 };
 use merklefs_format::{
     lookup_prolly_dir, validate_entry_name, EntryKind, Hash256, ProllyCursor, ValidatedShard,
-    ENTRY_FLAG_CHUNKED, ENTRY_FLAG_INLINE, MAX_NAMESPACE_DEPTH,
+    ENTRY_FLAG_CHUNKED, ENTRY_FLAG_INLINE, MAX_EXTENT_CHUNKS, MAX_NAMESPACE_DEPTH,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -994,7 +994,9 @@ impl MountInstance {
         loop {
             match self.prepare_writable_file_locked(ino, true)? {
                 WritableFilePrep::Chunked => {
-                    let Some(base_extent) = self.reserve_chunked_dirty_locked(ino)? else {
+                    let Some((base_extent, _)) =
+                        self.reserve_chunked_dirty_locked(ino, new_end)?
+                    else {
                         continue;
                     };
                     return self.write_chunked_locked(ino, &base_extent, offset, data, new_end);
@@ -1037,7 +1039,8 @@ impl MountInstance {
     fn reserve_chunked_dirty_locked(
         &self,
         ino: InodeId,
-    ) -> Result<Option<Arc<merklefs_format::ValidatedExtent>>, FsError> {
+        required_size: u64,
+    ) -> Result<Option<(Arc<merklefs_format::ValidatedExtent>, u32)>, FsError> {
         {
             let g = self.inner.read();
             let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
@@ -1046,8 +1049,10 @@ impl MountInstance {
                     backing: FileBacking::Chunked { base_extent, .. },
                     ..
                 } => {
+                    let chunk_count =
+                        validate_chunked_file_size(required_size, base_extent.chunk_size())?;
                     if rec.unlinked || g.active.dirty_inodes.contains(&ino) {
-                        return Ok(Some(Arc::clone(base_extent)));
+                        return Ok(Some((Arc::clone(base_extent), chunk_count)));
                     }
                 }
                 InodeState::File { .. } => return Ok(None),
@@ -1069,6 +1074,7 @@ impl MountInstance {
             InodeState::Dir { .. } => return Err(FsError::IsDir),
             InodeState::Symlink { .. } => return Err(FsError::InvalidArg("cannot CoW symlink")),
         };
+        let chunk_count = validate_chunked_file_size(required_size, base_extent.chunk_size())?;
         if !unlinked {
             g.active.dirty_inodes.insert(ino);
             if let Some((parent, name)) = g.parent_of.get(&ino).cloned() {
@@ -1078,7 +1084,7 @@ impl MountInstance {
                     .or_insert(DeltaEntry::Present(ino));
             }
         }
-        Ok(Some(base_extent))
+        Ok(Some((base_extent, chunk_count)))
     }
 
     fn write_chunked_locked(
@@ -1089,11 +1095,15 @@ impl MountInstance {
         data: &[u8],
         new_end: u64,
     ) -> Result<usize, FsError> {
+        validate_chunked_file_size(new_end, base_extent.chunk_size())?;
         let cs = base_extent.chunk_size() as u64;
         let mut done = 0usize;
         while done < data.len() {
             let cur_off = offset + done as u64;
-            let chunk_idx = (cur_off / cs) as u32;
+            let chunk_idx = u32::try_from(cur_off / cs).map_err(|_| FsError::FileTooLarge)?;
+            if (chunk_idx as usize) >= MAX_EXTENT_CHUNKS {
+                return Err(FsError::FileTooLarge);
+            }
             let in_chunk_off = cur_off % cs;
             let take = ((cs - in_chunk_off) as usize).min(data.len() - done);
 
@@ -1555,12 +1565,12 @@ impl MountInstance {
         loop {
             match self.prepare_writable_file_locked(ino, true)? {
                 WritableFilePrep::Chunked => {
-                    let Some(base_extent) = self.reserve_chunked_dirty_locked(ino)? else {
+                    let Some((base_extent, keep_chunks)) =
+                        self.reserve_chunked_dirty_locked(ino, new_size)?
+                    else {
                         continue;
                     };
                     let cs = base_extent.chunk_size() as u64;
-                    let keep_chunks = u32::try_from(new_size.div_ceil(cs))
-                        .map_err(|_| FsError::InvalidArg("chunked file size exceeds u32 chunk count"))?;
                     let last_idx = keep_chunks - 1;
                     let tail_len = new_size - (last_idx as u64) * cs;
 
@@ -2794,6 +2804,15 @@ fn classify_delta_entry(
             }
         }
     }
+}
+
+fn validate_chunked_file_size(size: u64, chunk_size: u32) -> Result<u32, FsError> {
+    let cs = chunk_size as u64;
+    let chunks = size.div_ceil(cs);
+    if chunks > MAX_EXTENT_CHUNKS as u64 {
+        return Err(FsError::FileTooLarge);
+    }
+    Ok(chunks as u32)
 }
 
 fn frozen_inode_kind(fi: &FrozenInode) -> EntryKind {

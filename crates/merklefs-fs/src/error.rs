@@ -22,6 +22,9 @@ pub enum FsError {
     #[error("invalid argument: {0}")]
     InvalidArg(&'static str),
 
+    #[error("file too large")]
+    FileTooLarge,
+
     #[error("read-only filesystem")]
     ReadOnly,
 
@@ -50,6 +53,7 @@ impl FsError {
             FsError::IsDir => libc::EISDIR,
             FsError::NotEmpty => libc::ENOTEMPTY,
             FsError::InvalidArg(_) => libc::EINVAL,
+            FsError::FileTooLarge => libc::EFBIG,
             FsError::ReadOnly => libc::EROFS,
             FsError::NotSupported => libc::EOPNOTSUPP,
             FsError::Busy(_) => libc::EBUSY,

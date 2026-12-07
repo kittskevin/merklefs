@@ -679,3 +679,46 @@ fn read_tree_entry_bytes_reads_shrunk_then_extended_chunked_file_completely() {
     assert!(bytes[shrink_size as usize..tail_off as usize].iter().all(|&b| b == 0));
     assert_eq!(&bytes[tail_off as usize..], tail_marker);
 }
+
+#[test]
+fn read_tree_entry_bytes_zero_pads_legacy_short_interior_chunk_and_continues() {
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(CasConfig::new(tmp.path().join("cas")), Arc::new(NoopFetcher)).unwrap();
+
+    // Construct a legacy ExtentShard directly where interior chunk 0 is physically shorter (100 B)
+    // than `chunk_size` (4 MiB), followed by chunk 1 containing a trailing marker.
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let short_c0 = cas.put_blob_bytes_local(&vec![b'A'; 100]).unwrap();
+    let marker = b"AFTER_SHORT_INTERIOR_CHUNK";
+    let c1 = cas.put_blob_bytes_local(marker).unwrap();
+    let logical_size = (cs + marker.len()) as u64;
+
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(logical_size, DEFAULT_CHUNK_SIZE, &[short_c0, c1]).unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_chunked(
+            b"legacy_short.bin".to_vec(),
+            0o644,
+            logical_size,
+            1,
+            ext_id,
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let (bytes, truncated, blobs_opened, _) =
+        read_merkle_file_bytes(&cas, root, b"legacy_short.bin", logical_size as usize + 64)
+            .unwrap()
+            .expect("legacy_short.bin must exist");
+    assert!(!truncated);
+    assert_eq!(blobs_opened, 2, "must continue reading chunk 1 after short chunk 0");
+    assert_eq!(bytes.len(), logical_size as usize);
+    assert!(bytes[..100].iter().all(|&b| b == b'A'));
+    assert!(
+        bytes[100..cs].iter().all(|&b| b == 0),
+        "short interior chunk tail [100..chunk_size) must be zero-padded"
+    );
+    assert_eq!(&bytes[cs..], marker, "chunk 1 must stay aligned at offset chunk_size");
+}
