@@ -161,7 +161,17 @@ pub fn materialize_snapshot(
                         removed_bindings.push((dir_ino, name.clone()));
                     }
                     DeltaEntry::SubtreeBind { ino, shard_id } => {
-                        let actual_shard = dir_rebases.get(ino).copied().unwrap_or(*shard_id);
+                        let actual_shard = dir_rebases
+                            .get(ino)
+                            .copied()
+                            .or_else(|| match frozen.frozen_inodes.get(ino) {
+                                Some(FrozenInode::Dir {
+                                    base_shard: Some(s),
+                                    ..
+                                }) => Some(*s),
+                                _ => None,
+                            })
+                            .unwrap_or(*shard_id);
                         let attrs = match frozen.frozen_inodes.get(ino) {
                             Some(FrozenInode::Dir { attrs, .. }) => *attrs,
                             _ => InodeAttrs::dir(0o755, InodeAttrs::now_ns()),

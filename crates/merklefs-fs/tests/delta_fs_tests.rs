@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use merklefs_cas::{CasConfig, CasStore, NoopFetcher};
+use merklefs_cas::{CasConfig, CasError, CasStore, MetaKind, NoopFetcher, ObjectFetcher, StagingWriter};
 use merklefs_delta::ROOT_INO;
 use merklefs_format::{
     build_prolly_dir, lookup_prolly_dir, DirEntryInput, ExtentShardBuilder, Hash256,
@@ -1739,3 +1740,773 @@ fn chunked_shrink_snapshot_extend_snapshot_and_concurrent_seal() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn snapshot_invalid_pin_name_does_not_wedge_mount() {
+    let tmp = temp_dir("snap-invalid-pin");
+    let cas = setup_cas(&tmp);
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"a.txt".to_vec(),
+            0o644,
+            1,
+            b"v0".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "inv-pin".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    let (ino, _) = mnt.lookup(ROOT_INO, b"a.txt").unwrap();
+    mnt.write(ino, 0, b"v1-edited").unwrap();
+
+    for bad_pin in ["", "../escape", "bad/slash", ".hidden", "a..b"] {
+        let err = mnt.snapshot(Some(bad_pin)).unwrap_err();
+        assert!(
+            matches!(err, FsError::Cas(CasError::InvalidRootName(_))),
+            "expected InvalidRootName for {bad_pin:?}, got {err:?}"
+        );
+        assert!(
+            !mnt.stats().has_frozen_snapshot,
+            "invalid pin_name {bad_pin:?} must not leave a frozen snapshot wedged"
+        );
+    }
+
+    // Subsequent valid snapshot must succeed cleanly and persist all edits.
+    let snap = mnt.snapshot(Some("valid_pin-1")).unwrap();
+    assert!(!mnt.stats().has_frozen_snapshot);
+    assert_eq!(
+        fs::read_to_string(tmp.join("cas/roots/valid_pin-1.root"))
+            .unwrap()
+            .trim(),
+        snap.new_root_shard_id.to_hex()
+    );
+
+    let ro = MountInstance::new(
+        MountConfig {
+            mount_id: "inv-pin-ro".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (r_ino, _) = ro.lookup(ROOT_INO, b"a.txt").unwrap();
+    assert_eq!(ro.read(r_ino, 0, 64).unwrap(), b"v1-edited");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+struct HookedBlobFetcher {
+    target_id: Hash256,
+    payload: Vec<u8>,
+    fail_first: AtomicBool,
+    attempts: AtomicUsize,
+    on_fetch: Mutex<Option<Box<dyn FnMut(usize) + Send>>>,
+}
+
+impl ObjectFetcher for HookedBlobFetcher {
+    fn fetch_metadata(&self, _kind: MetaKind, id: Hash256) -> Result<Vec<u8>, CasError> {
+        Err(CasError::NotFound(id))
+    }
+
+    fn fetch_payload(&self, id: Hash256, staging: &mut StagingWriter) -> Result<(), CasError> {
+        if id != self.target_id {
+            return Err(CasError::NotFound(id));
+        }
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(cb) = self.on_fetch.lock().unwrap().as_mut() {
+            cb(attempt);
+        }
+        if self.fail_first.swap(false, Ordering::SeqCst) {
+            return Err(CasError::NotFound(id));
+        }
+        staging.write_all(&self.payload)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn snapshot_transient_phase2_failure_and_stale_advance_rollback_cleanly() {
+    let tmp = temp_dir("snap-rollback");
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let cs_u64 = cs as u64;
+    let init_size = cs_u64 * 2; // 8 MiB chunked file
+
+    // Precompute remote chunk 1's canonical Domain::Blob digest WITHOUT storing it locally!
+    let c1_bytes = vec![0x22u8; cs];
+    let c1_id = merklefs_format::hash_blob(&c1_bytes);
+
+    let fetcher = Arc::new(HookedBlobFetcher {
+        target_id: c1_id,
+        payload: c1_bytes,
+        fail_first: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+        on_fetch: Mutex::new(None),
+    });
+    let cas = CasStore::open(CasConfig::new(tmp.join("cas")), fetcher.clone()).unwrap();
+
+    let c0_id = cas.put_blob_bytes_local(&vec![0x11u8; cs]).unwrap();
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0_id, c1_id]).unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let base_sub = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"old_base.txt".to_vec(),
+            0o644,
+            1,
+            b"should-stay-masked".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_chunked(b"remote.bin".to_vec(), 0o644, init_size, 1, ext_id),
+            DirEntryInput::file_inline(b"base_edit.txt".to_vec(), 0o644, 1, b"v0".to_vec()),
+            DirEntryInput::dir(b"recreated".to_vec(), 0o755, 1, base_sub),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "rollback".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Pre-seal mutations:
+    // 1. Shrink chunked file mid-chunk 1 so materialize_snapshot must fetch remote `c1_id`.
+    let (rem_ino, _) = mnt.lookup(ROOT_INO, b"remote.bin").unwrap();
+    let shrink_size = cs_u64 + 4096;
+    mnt.setattr(rem_ino, None, Some(shrink_size), None).unwrap();
+
+    // 2. Edit base file, create pre-seal files, and recreate `recreated/` as an opaque dir.
+    let (edit_ino, _) = mnt.lookup(ROOT_INO, b"base_edit.txt").unwrap();
+    mnt.write(edit_ino, 0, b"v1-pre-seal").unwrap();
+    let (pre_keep_ino, _) = mnt.create(ROOT_INO, b"pre_keep.txt", 0o644).unwrap();
+    mnt.write(pre_keep_ino, 0, b"kept-from-pre-seal").unwrap();
+    let (pre_unlinked_ino, _) = mnt.create(ROOT_INO, b"pre_unlinked.txt", 0o644).unwrap();
+    mnt.write(pre_unlinked_ino, 0, b"will-be-unlinked-post-seal")
+        .unwrap();
+
+    let (old_rec_dir, _) = mnt.lookup(ROOT_INO, b"recreated").unwrap();
+    mnt.unlink(old_rec_dir, b"old_base.txt").unwrap();
+    mnt.rmdir(ROOT_INO, b"recreated").unwrap();
+    let (new_rec_dir, _) = mnt.mkdir(ROOT_INO, b"recreated", 0o755).unwrap();
+    let (pre_inner_ino, _) = mnt.create(new_rec_dir, b"pre_inner.txt", 0o644).unwrap();
+    mnt.write(pre_inner_ino, 0, b"inner-pre").unwrap();
+
+    // Inject post-seal mutations DURING Phase-2 materialization right before the transient error!
+    let hook_mnt = Arc::clone(&mnt);
+    *fetcher.on_fetch.lock().unwrap() = Some(Box::new(move |attempt| {
+        if attempt == 1 {
+            assert!(hook_mnt.stats().has_frozen_snapshot);
+            // Concurrent post-seal mutations:
+            hook_mnt.write(edit_ino, 0, b"v2-post-seal").unwrap();
+            let (post_new, _) = hook_mnt.create(ROOT_INO, b"post_new.txt", 0o644).unwrap();
+            hook_mnt.write(post_new, 0, b"created-post-seal").unwrap();
+            hook_mnt.unlink(ROOT_INO, b"pre_unlinked.txt").unwrap();
+            let (post_inner, _) = hook_mnt
+                .create(new_rec_dir, b"post_inner.txt", 0o644)
+                .unwrap();
+            hook_mnt.write(post_inner, 0, b"inner-post").unwrap();
+        }
+    }));
+
+    // Attempt 1: Phase-2 fails on missing remote chunk -> MUST roll back cleanly!
+    let err = mnt.snapshot(Some("snap-after-retry")).unwrap_err();
+    assert!(matches!(err, FsError::Cas(CasError::NotFound(_))));
+    assert!(
+        !mnt.stats().has_frozen_snapshot,
+        "failed snapshot must clear frozen state"
+    );
+    // Verify no leaked frozen snapshot scratch clones remain on disk.
+    let mut leaked_snap_clones = Vec::new();
+    for entry in fs::read_dir(tmp.join("scratch")).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.is_dir() {
+            for f in fs::read_dir(&dir).unwrap() {
+                let name = f.unwrap().file_name().to_string_lossy().into_owned();
+                if name.starts_with("snap-") || name.starts_with("snapc-") {
+                    leaked_snap_clones.push(name);
+                }
+            }
+        }
+    }
+    assert!(
+        leaked_snap_clones.is_empty(),
+        "failed snapshot leaked frozen scratch clones: {leaked_snap_clones:?}"
+    );
+
+    // Live mount must preserve BOTH pre-seal and post-seal mutations without resurrecting unlinked files!
+    assert_eq!(mnt.read(edit_ino, 0, 64).unwrap(), b"v2-post-seal");
+    assert_eq!(
+        mnt.read(pre_keep_ino, 0, 64).unwrap(),
+        b"kept-from-pre-seal"
+    );
+    assert!(matches!(
+        mnt.lookup(ROOT_INO, b"pre_unlinked.txt"),
+        Err(FsError::NotFound)
+    ));
+    let (post_new_ino, _) = mnt.lookup(ROOT_INO, b"post_new.txt").unwrap();
+    assert_eq!(
+        mnt.read(post_new_ino, 0, 64).unwrap(),
+        b"created-post-seal"
+    );
+    assert!(matches!(
+        mnt.lookup(new_rec_dir, b"old_base.txt"),
+        Err(FsError::NotFound)
+    ));
+    assert_eq!(mnt.read(pre_inner_ino, 0, 64).unwrap(), b"inner-pre");
+    let (post_inner_ino, _) = mnt.lookup(new_rec_dir, b"post_inner.txt").unwrap();
+    assert_eq!(mnt.read(post_inner_ino, 0, 64).unwrap(), b"inner-post");
+
+    // Attempt 2: Transient error cleared -> snapshot succeeds with ALL data intact!
+    let snap = mnt.snapshot(Some("snap-after-retry")).unwrap();
+    assert!(!mnt.stats().has_frozen_snapshot);
+    assert_eq!(
+        fs::read_to_string(tmp.join("cas/roots/snap-after-retry.root"))
+            .unwrap()
+            .trim(),
+        snap.new_root_shard_id.to_hex()
+    );
+
+    let ro = MountInstance::new(
+        MountConfig {
+            mount_id: "rollback-ro".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (r_edit, _) = ro.lookup(ROOT_INO, b"base_edit.txt").unwrap();
+    assert_eq!(ro.read(r_edit, 0, 64).unwrap(), b"v2-post-seal");
+    let (r_keep, _) = ro.lookup(ROOT_INO, b"pre_keep.txt").unwrap();
+    assert_eq!(ro.read(r_keep, 0, 64).unwrap(), b"kept-from-pre-seal");
+    let (r_post, _) = ro.lookup(ROOT_INO, b"post_new.txt").unwrap();
+    assert_eq!(ro.read(r_post, 0, 64).unwrap(), b"created-post-seal");
+    assert!(matches!(
+        ro.lookup(ROOT_INO, b"pre_unlinked.txt"),
+        Err(FsError::NotFound)
+    ));
+    let (r_rec, _) = ro.lookup(ROOT_INO, b"recreated").unwrap();
+    assert!(matches!(
+        ro.lookup(r_rec, b"old_base.txt"),
+        Err(FsError::NotFound)
+    ));
+    let (r_pi, _) = ro.lookup(r_rec, b"pre_inner.txt").unwrap();
+    assert_eq!(ro.read(r_pi, 0, 64).unwrap(), b"inner-pre");
+    let (r_po, _) = ro.lookup(r_rec, b"post_inner.txt").unwrap();
+    assert_eq!(ro.read(r_po, 0, 64).unwrap(), b"inner-post");
+    let (r_rem, r_rem_attrs) = ro.lookup(ROOT_INO, b"remote.bin").unwrap();
+    assert_eq!(r_rem_attrs.size, shrink_size);
+    assert_eq!(ro.read(r_rem, cs_u64, 4096).unwrap(), vec![0x22u8; 4096]);
+
+    // Part B: Verify `snapshot()` returns Err(Busy) when `advance_base` returns Ok(false)
+    // (e.g. if the sealed snapshot was aborted concurrently before `advance_base` ran).
+    let c2_bytes = vec![0x33u8; cs];
+    let c2_id = merklefs_format::hash_blob(&c2_bytes);
+    let fetcher2 = Arc::new(HookedBlobFetcher {
+        target_id: c2_id,
+        payload: c2_bytes,
+        fail_first: AtomicBool::new(false),
+        attempts: AtomicUsize::new(0),
+        on_fetch: Mutex::new(None),
+    });
+    let cas2 = CasStore::open(CasConfig::new(tmp.join("cas2")), fetcher2.clone()).unwrap();
+    let c0_2 = cas2.put_blob_bytes_local(&vec![0x11u8; cs]).unwrap();
+    let (ext2_id, ext2_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0_2, c2_id]).unwrap();
+    cas2.put_extent_shard_local(ext2_bytes).unwrap();
+    let root2 = build_prolly_dir(
+        &[DirEntryInput::file_chunked(
+            b"stale_adv.bin".to_vec(),
+            0o644,
+            init_size,
+            1,
+            ext2_id,
+        )],
+        cas2.as_ref(),
+    )
+    .unwrap();
+    let mnt2 = MountInstance::new(
+        MountConfig {
+            mount_id: "stale-adv".into(),
+            root_shard_id: root2,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas2),
+    )
+    .unwrap();
+    let (sa_ino, _) = mnt2.lookup(ROOT_INO, b"stale_adv.bin").unwrap();
+    mnt2.setattr(sa_ino, None, Some(cs_u64 + 8192), None)
+        .unwrap();
+    let hook_mnt2 = Arc::clone(&mnt2);
+    *fetcher2.on_fetch.lock().unwrap() = Some(Box::new(move |attempt| {
+        if attempt == 1 {
+            // Abort frozen_gen=1 mid-snapshot so `advance_base` returns Ok(false)!
+            assert!(hook_mnt2.abort_snapshot(1));
+        }
+    }));
+
+    let busy_err = mnt2.snapshot(None).unwrap_err();
+    assert!(
+        matches!(busy_err, FsError::Busy(_)),
+        "expected Busy when advance_base returns Ok(false), got {busy_err:?}"
+    );
+    assert!(!mnt2.stats().has_frozen_snapshot);
+    // Next snapshot must succeed with the rolled-back truncation intact.
+    let recovered = mnt2.snapshot(None).unwrap();
+    let ro2 = MountInstance::new(
+        MountConfig {
+            mount_id: "stale-adv-ro".into(),
+            root_shard_id: recovered.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas2),
+    )
+    .unwrap();
+    let (_, r_attrs) = ro2.lookup(ROOT_INO, b"stale_adv.bin").unwrap();
+    assert_eq!(r_attrs.size, cs_u64 + 8192);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn post_seal_dir_rename_does_not_rollback_pre_seal_edits_on_next_snapshot() {
+    let tmp = temp_dir("post-seal-dir-rename");
+    let cas = setup_cas(&tmp);
+
+    let sub_shard = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"deep.txt".to_vec(),
+            0o644,
+            1,
+            b"deep-v0".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let dir_a_shard = build_prolly_dir(
+        &[
+            DirEntryInput::file_inline(b"file.txt".to_vec(), 0o644, 1, b"v0".to_vec()),
+            DirEntryInput::dir(b"sub".to_vec(), 0o755, 1, sub_shard),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let root = build_prolly_dir(
+        &[DirEntryInput::dir(b"dirA".to_vec(), 0o755, 1, dir_a_shard)],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "post-seal-ren".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Pre-seal edits inside dirA and dirA/sub.
+    let (dir_a, _) = mnt.lookup(ROOT_INO, b"dirA").unwrap();
+    let (file_ino, _) = mnt.lookup(dir_a, b"file.txt").unwrap();
+    mnt.write(file_ino, 0, b"v1-pre-seal").unwrap();
+    let (added_ino, _) = mnt.create(dir_a, b"added.txt", 0o644).unwrap();
+    mnt.write(added_ino, 0, b"added-pre-seal").unwrap();
+    let (sub_ino, _) = mnt.lookup(dir_a, b"sub").unwrap();
+    let (deep_ino, _) = mnt.lookup(sub_ino, b"deep.txt").unwrap();
+    mnt.write(deep_ino, 0, b"deep-v1-pre-seal").unwrap();
+
+    // Phase 1: seal snapshot 1.
+    let frozen = mnt.seal_snapshot().unwrap();
+
+    // Post-seal directory renames BEFORE advance_base!
+    // At this moment, `dir_a` and `sub_ino` still hold their pre-rebase `base_shard`s.
+    mnt.rename(ROOT_INO, b"dirA", ROOT_INO, b"dirB").unwrap();
+    mnt.rename(dir_a, b"sub", ROOT_INO, b"moved_sub").unwrap();
+
+    // Phase 2 & 3: materialize & commit snapshot 1.
+    let plan = materialize_snapshot(&cas, &frozen).unwrap();
+    let snap1_root = plan.new_base_root;
+    assert!(mnt.advance_base(plan).unwrap());
+
+    // Snapshot 1 must contain pre-seal paths and edits.
+    let ro1 = MountInstance::new(
+        MountConfig {
+            mount_id: "ren-ro1".into(),
+            root_shard_id: snap1_root,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let (r1_a, _) = ro1.lookup(ROOT_INO, b"dirA").unwrap();
+    let (r1_f, _) = ro1.lookup(r1_a, b"file.txt").unwrap();
+    assert_eq!(ro1.read(r1_f, 0, 64).unwrap(), b"v1-pre-seal");
+    let (r1_add, _) = ro1.lookup(r1_a, b"added.txt").unwrap();
+    assert_eq!(ro1.read(r1_add, 0, 64).unwrap(), b"added-pre-seal");
+    let (r1_sub, _) = ro1.lookup(r1_a, b"sub").unwrap();
+    let (r1_deep, _) = ro1.lookup(r1_sub, b"deep.txt").unwrap();
+    assert_eq!(ro1.read(r1_deep, 0, 64).unwrap(), b"deep-v1-pre-seal");
+    assert!(matches!(
+        ro1.lookup(ROOT_INO, b"dirB"),
+        Err(FsError::NotFound)
+    ));
+
+    // With ZERO further edits inside `dirB` or `moved_sub`, take snapshot 2 + remount!
+    let snap2 = mnt.snapshot(None).unwrap();
+    let ro2 = MountInstance::new(
+        MountConfig {
+            mount_id: "ren-ro2".into(),
+            root_shard_id: snap2.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    assert!(matches!(
+        ro2.lookup(ROOT_INO, b"dirA"),
+        Err(FsError::NotFound)
+    ));
+    let (r2_b, _) = ro2.lookup(ROOT_INO, b"dirB").unwrap();
+    let (r2_f, _) = ro2.lookup(r2_b, b"file.txt").unwrap();
+    assert_eq!(
+        ro2.read(r2_f, 0, 64).unwrap(),
+        b"v1-pre-seal",
+        "dirB/file.txt must NOT roll back to pre-rebase v0!"
+    );
+    let (r2_add, _) = ro2.lookup(r2_b, b"added.txt").unwrap();
+    assert_eq!(
+        ro2.read(r2_add, 0, 64).unwrap(),
+        b"added-pre-seal",
+        "dirB/added.txt must NOT vanish on snapshot 2!"
+    );
+    assert!(matches!(ro2.lookup(r2_b, b"sub"), Err(FsError::NotFound)));
+
+    let (r2_moved, _) = ro2.lookup(ROOT_INO, b"moved_sub").unwrap();
+    let (r2_deep, _) = ro2.lookup(r2_moved, b"deep.txt").unwrap();
+    assert_eq!(
+        ro2.read(r2_deep, 0, 64).unwrap(),
+        b"deep-v1-pre-seal",
+        "moved_sub/deep.txt must NOT roll back to pre-rebase deep-v0!"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn concurrent_unlink_rmdir_rename_swap_subtree_prevent_toctou_corruption() {
+    let tmp = temp_dir("conc-ns-toctou");
+    let cas = setup_cas(&tmp);
+    let root = build_prolly_dir(&[], cas.as_ref()).unwrap();
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "ns-toctou".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // 1. Race `unlink(ROOT, "slot")` vs `rename(ROOT, "slot", ROOT, "saved")`:
+    //    Exactly one must win; `unlink` must NEVER mark a moved inode unlinked!
+    for round in 0..80u32 {
+        let payload = format!("round-{round}").into_bytes();
+        let (ino, _) = mnt.create(ROOT_INO, b"slot", 0o644).unwrap();
+        mnt.write(ino, 0, &payload).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t_unlink = thread::spawn(move || {
+            b1.wait();
+            m1.unlink(ROOT_INO, b"slot")
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t_rename = thread::spawn(move || {
+            b2.wait();
+            m2.rename(ROOT_INO, b"slot", ROOT_INO, b"saved")
+        });
+
+        let r_unlink = t_unlink.join().unwrap();
+        let r_rename = t_rename.join().unwrap();
+        assert_ne!(
+            r_unlink.is_ok(),
+            r_rename.is_ok(),
+            "round {round}: unlink ({r_unlink:?}) and rename ({r_rename:?}) must be mutually exclusive"
+        );
+        if r_rename.is_ok() {
+            assert!(matches!(r_unlink, Err(FsError::NotFound)));
+            let (saved_ino, _) = mnt.lookup(ROOT_INO, b"saved").unwrap();
+            assert_eq!(saved_ino, ino);
+            assert_eq!(mnt.read(saved_ino, 0, 64).unwrap(), payload);
+            mnt.unlink(ROOT_INO, b"saved").unwrap();
+        } else {
+            assert!(matches!(r_rename, Err(FsError::NotFound)));
+            assert!(matches!(
+                mnt.lookup(ROOT_INO, b"saved"),
+                Err(FsError::NotFound)
+            ));
+        }
+    }
+
+    // 2. Race `rmdir(ROOT, "rdir")` vs `create(rdir, "child")` on BOTH newly-created opaque
+    //    directories AND base-shard-backed directories (exercising CAS ProllyCursor scan + token revalidation):
+    //    NEVER allow both to succeed (no non-empty rmdir, no create into unlinked dir).
+    for round in 0..80u32 {
+        let dir_ino = if round % 4 == 0 {
+            // Base-shard-backed dir: seed a file, snapshot so `rdir` has `base_shard = Some(...)`,
+            // then unlink the seed file so `rdir` is empty only after applying the whiteout.
+            let (d, _) = mnt.mkdir(ROOT_INO, b"rdir", 0o755).unwrap();
+            let (seed, _) = mnt.create(d, b"seed", 0o644).unwrap();
+            mnt.write(seed, 0, b"x").unwrap();
+            mnt.snapshot(None).unwrap();
+            mnt.unlink(d, b"seed").unwrap();
+            d
+        } else {
+            mnt.mkdir(ROOT_INO, b"rdir", 0o755).unwrap().0
+        };
+        // Pin nlookup so if rmdir wins, the inode remains in `inodes` with `unlinked = true`.
+        mnt.inc_lookup(dir_ino);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t_rmdir = thread::spawn(move || {
+            b1.wait();
+            m1.rmdir(ROOT_INO, b"rdir")
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t_create = thread::spawn(move || {
+            b2.wait();
+            m2.create(dir_ino, b"child", 0o644)
+        });
+
+        let r_rmdir = t_rmdir.join().unwrap();
+        let r_create = t_create.join().unwrap();
+        assert_ne!(
+            r_rmdir.is_ok(),
+            r_create.is_ok(),
+            "round {round}: rmdir ({r_rmdir:?}) and create ({r_create:?}) must be mutually exclusive"
+        );
+        if r_create.is_ok() {
+            assert!(matches!(r_rmdir, Err(FsError::NotEmpty)));
+            assert!(mnt.lookup(dir_ino, b"child").is_ok());
+            mnt.unlink(dir_ino, b"child").unwrap();
+            mnt.rmdir(ROOT_INO, b"rdir").unwrap();
+        } else {
+            assert!(matches!(r_create, Err(FsError::NotFound)));
+            assert!(matches!(
+                mnt.lookup(ROOT_INO, b"rdir"),
+                Err(FsError::NotFound)
+            ));
+        }
+        mnt.forget(dir_ino, 1);
+    }
+
+    // 3. Race opposite directory renames attempting to create a cycle (`a -> c/d/a` vs `c -> a/b/c`):
+    //    At most one can succeed; the other MUST fail with InvalidArg (cycle rejection).
+    for round in 0..80u32 {
+        let (a_ino, _) = mnt.mkdir(ROOT_INO, b"a", 0o755).unwrap();
+        let (b_ino, _) = mnt.mkdir(a_ino, b"b", 0o755).unwrap();
+        let (c_ino, _) = mnt.mkdir(ROOT_INO, b"c", 0o755).unwrap();
+        let (d_ino, _) = mnt.mkdir(c_ino, b"d", 0o755).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t1 = thread::spawn(move || {
+            b1.wait();
+            m1.rename(ROOT_INO, b"a", d_ino, b"a")
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t2 = thread::spawn(move || {
+            b2.wait();
+            m2.rename(ROOT_INO, b"c", b_ino, b"c")
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(
+            !(r1.is_ok() && r2.is_ok()),
+            "round {round}: concurrent opposite renames created a cycle!"
+        );
+        assert!(
+            r1.is_ok() || r2.is_ok(),
+            "round {round}: one of the two renames should succeed (r1={r1:?}, r2={r2:?})"
+        );
+        if r1.is_ok() {
+            assert!(matches!(r2, Err(FsError::InvalidArg(_))));
+            mnt.rmdir(a_ino, b"b").unwrap();
+            mnt.rmdir(d_ino, b"a").unwrap();
+            mnt.rmdir(c_ino, b"d").unwrap();
+            mnt.rmdir(ROOT_INO, b"c").unwrap();
+        } else {
+            assert!(matches!(r1, Err(FsError::InvalidArg(_))));
+            mnt.rmdir(c_ino, b"d").unwrap();
+            mnt.rmdir(b_ino, b"c").unwrap();
+            mnt.rmdir(a_ino, b"b").unwrap();
+            mnt.rmdir(ROOT_INO, b"a").unwrap();
+        }
+    }
+
+    // 4. Race `swap_subtree(&["parent", "target"], fresh)` against `rename(parent, "target", ROOT, "rescued")`:
+    //    Pre-create `ROOT/rescued` as a file so if `swap_subtree` wins first (making `target` a dir),
+    //    `rename` fails `NotDir`; if `rename` wins first, `swap_subtree` must NEVER unlink `rescued`!
+    let fresh_shard = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"swapped.txt".to_vec(),
+            0o644,
+            1,
+            b"fresh".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+    for round in 0..60u32 {
+        let (parent_ino, _) = mnt.mkdir(ROOT_INO, b"parent", 0o755).unwrap();
+        let (target_ino, _) = mnt.create(parent_ino, b"target", 0o644).unwrap();
+        let payload = format!("rescue-{round}").into_bytes();
+        mnt.write(target_ino, 0, &payload).unwrap();
+        let (sentinel_ino, _) = mnt.create(ROOT_INO, b"rescued", 0o644).unwrap();
+        mnt.write(sentinel_ino, 0, b"sentinel").unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t_swap = thread::spawn(move || {
+            b1.wait();
+            m1.swap_subtree(&[b"parent", b"target"], fresh_shard)
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t_rescue = thread::spawn(move || {
+            b2.wait();
+            m2.rename(parent_ino, b"target", ROOT_INO, b"rescued")
+        });
+
+        let r_swap = t_swap.join().unwrap();
+        let r_rescue = t_rescue.join().unwrap();
+        assert!(r_swap.is_ok(), "round {round}: swap_subtree failed: {r_swap:?}");
+        let (swapped_dir, _) = mnt.lookup(parent_ino, b"target").unwrap();
+        let (swapped_f, _) = mnt.lookup(swapped_dir, b"swapped.txt").unwrap();
+        assert_eq!(mnt.read(swapped_f, 0, 16).unwrap(), b"fresh");
+
+        if r_rescue.is_ok() {
+            let (rescued_ino, _) = mnt.lookup(ROOT_INO, b"rescued").unwrap();
+            assert_eq!(rescued_ino, target_ino);
+            assert_eq!(mnt.read(rescued_ino, 0, 64).unwrap(), payload);
+            // Verify rescued file survives a snapshot (was not marked unlinked by swap_subtree!).
+            if round % 15 == 0 {
+                let snap = mnt.snapshot(None).unwrap();
+                let ro = MountInstance::new(
+                    MountConfig {
+                        mount_id: format!("rescue-ro-{round}"),
+                        root_shard_id: snap.new_root_shard_id,
+                        scratch_root: tmp.join("scratch"),
+                        read_only: true,
+                    },
+                    Arc::clone(&cas),
+                )
+                .unwrap();
+                let (r_ino, _) = ro.lookup(ROOT_INO, b"rescued").unwrap();
+                assert_eq!(ro.read(r_ino, 0, 64).unwrap(), payload);
+            }
+        } else {
+            assert!(matches!(r_rescue, Err(FsError::NotDir | FsError::NotFound)));
+            let (rescued_ino, _) = mnt.lookup(ROOT_INO, b"rescued").unwrap();
+            assert_eq!(mnt.read(rescued_ino, 0, 64).unwrap(), b"sentinel");
+        }
+
+        // Clean up for next round.
+        mnt.unlink(ROOT_INO, b"rescued").unwrap();
+        mnt.unlink(swapped_dir, b"swapped.txt").unwrap();
+        mnt.rmdir(parent_ino, b"target").unwrap();
+        mnt.rmdir(ROOT_INO, b"parent").unwrap();
+    }
+
+    // 5. Race `swap_subtree(&["pdir", "leaf"], fresh)` against `rename(ROOT, "pdir", ROOT, "pdir_moved")`:
+    //    If `swap_subtree` sees `pdir` gone, it returns NotFound without mutating `pdir_moved`.
+    for round in 0..40u32 {
+        let (pdir_ino, _) = mnt.mkdir(ROOT_INO, b"pdir", 0o755).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t_swap = thread::spawn(move || {
+            b1.wait();
+            m1.swap_subtree(&[b"pdir", b"leaf"], fresh_shard)
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t_move = thread::spawn(move || {
+            b2.wait();
+            m2.rename(ROOT_INO, b"pdir", ROOT_INO, b"pdir_moved")
+        });
+
+        let r_swap = t_swap.join().unwrap();
+        t_move.join().unwrap().unwrap();
+        let (moved_ino, _) = mnt.lookup(ROOT_INO, b"pdir_moved").unwrap();
+        assert_eq!(moved_ino, pdir_ino);
+        match r_swap {
+            Ok(_) => {
+                // Swap happened before rename; `pdir_moved/leaf` must exist with fresh_shard.
+                let (leaf_dir, _) = mnt.lookup(moved_ino, b"leaf").unwrap();
+                mnt.unlink(leaf_dir, b"swapped.txt").unwrap();
+                mnt.rmdir(moved_ino, b"leaf").unwrap();
+            }
+            Err(FsError::NotFound) => {
+                // Rename happened first; `pdir_moved` must remain empty.
+                assert!(matches!(
+                    mnt.lookup(moved_ino, b"leaf"),
+                    Err(FsError::NotFound)
+                ));
+            }
+            Err(e) => panic!("round {round}: unexpected swap_subtree error: {e:?}"),
+        }
+        mnt.rmdir(ROOT_INO, b"pdir_moved").unwrap();
+    }
+
+    // Final snapshot must succeed cleanly after all races.
+    let final_snap = mnt.snapshot(None).unwrap();
+    assert!(!mnt.stats().has_frozen_snapshot);
+    let _ = final_snap;
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+

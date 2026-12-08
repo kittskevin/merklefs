@@ -155,6 +155,8 @@ struct MountInner {
     dentries: HashMap<(InodeId, Vec<u8>), InodeId>,
     /// Full reverse ancestry for all instantiated dirs and dirty nodes.
     parent_of: HashMap<InodeId, (InodeId, Vec<u8>)>,
+    /// Per-directory mutation generation bumped on any child entry change under that directory.
+    dir_gens: HashMap<InodeId, u64>,
     /// Deterministic base inode slot table keyed by `(parent_ino, leaf_shard_id)`.
     shard_slots: HashMap<(InodeId, Hash256), u32>,
     next_shard_slot: u32,
@@ -225,25 +227,98 @@ impl MountInner {
         }
     }
 
-    fn is_ancestor(&self, possible_ancestor: InodeId, mut node: InodeId) -> bool {
+    fn dir_gen(&self, dir_ino: InodeId) -> u64 {
+        self.dir_gens.get(&dir_ino).copied().unwrap_or(0)
+    }
+
+    fn frozen_gen(&self) -> Option<u64> {
+        self.frozen.as_ref().map(|f| f.frozen_gen)
+    }
+
+    fn dir_state_token(&self, dir_ino: InodeId) -> (u64, u64, Option<u64>) {
+        (self.base_epoch, self.dir_gen(dir_ino), self.frozen_gen())
+    }
+
+    /// Resolve `(parent_ino, name)` against in-memory state only (overlay + instantiated `dentries`).
+    /// Returns:
+    /// - `Ok(Ok(Some(ino)))` if definitely present and live (`!unlinked`)
+    /// - `Ok(Ok(None))` if definitely absent (`Whiteout`, `OpaqueStop`, or no `base_shard`)
+    /// - `Ok(Err(base_shard))` if it fell through to an uninstantiated `base_shard`
+    fn resolve_live_in_memory(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+    ) -> Result<Result<Option<InodeId>, Hash256>, FsError> {
+        let parent_rec = self.inodes.get(&parent_ino).ok_or(FsError::NotFound)?;
+        if parent_rec.unlinked {
+            return Err(FsError::NotFound);
+        }
+        let base_shard = match &parent_rec.state {
+            InodeState::Dir { base_shard, .. } => *base_shard,
+            _ => return Err(FsError::NotDir),
+        };
+        match self.resolve_overlay_entry(parent_ino, name) {
+            OverlayLookup::Found(ino) => match self.inodes.get(&ino) {
+                Some(rec) if !rec.unlinked => Ok(Ok(Some(ino))),
+                _ => Ok(Ok(None)),
+            },
+            OverlayLookup::Whiteout | OverlayLookup::OpaqueStop => Ok(Ok(None)),
+            OverlayLookup::Fallthrough => {
+                if let Some(&ino) = self.dentries.get(&(parent_ino, name.to_vec())) {
+                    if let Some(rec) = self.inodes.get(&ino) {
+                        if !rec.unlinked {
+                            return Ok(Ok(Some(ino)));
+                        }
+                    }
+                }
+                match base_shard {
+                    Some(sid) => Ok(Err(sid)),
+                    None => Ok(Ok(None)),
+                }
+            }
+        }
+    }
+
+    /// Verify `new_parent` is a live directory reachable from `ROOT_INO`, and when moving a
+    /// directory (`src_is_dir`), reject moving `src_ino` into itself or any of its descendants.
+    fn check_rename_ancestry(
+        &self,
+        src_ino: InodeId,
+        src_is_dir: bool,
+        new_parent: InodeId,
+    ) -> Result<(), FsError> {
+        let mut cur = new_parent;
         let mut hops = 0usize;
         loop {
-            if node == possible_ancestor {
-                return true;
+            if src_is_dir && cur == src_ino {
+                return Err(FsError::InvalidArg(
+                    "cannot rename directory into its own descendant",
+                ));
             }
-            if node == ROOT_INO || hops > MAX_NAMESPACE_DEPTH * 2 {
-                return false;
-            }
-            let Some(&(parent, _)) = self.parent_of.get(&node) else {
-                return false;
+            let Some(rec) = self.inodes.get(&cur) else {
+                return Err(FsError::NotFound);
             };
-            node = parent;
+            if rec.unlinked {
+                return Err(FsError::NotFound);
+            }
+            if cur == ROOT_INO {
+                return Ok(());
+            }
+            if hops > MAX_NAMESPACE_DEPTH * 2 {
+                return Err(FsError::InvalidArg("namespace depth exceeded"));
+            }
+            let Some(&(parent, _)) = self.parent_of.get(&cur) else {
+                return Err(FsError::NotFound);
+            };
+            cur = parent;
             hops += 1;
         }
     }
 
     fn bump_dir_mtime(&mut self, dir_ino: InodeId) {
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        let gen = self.dir_gens.entry(dir_ino).or_insert(0);
+        *gen = gen.wrapping_add(1);
         let now = InodeAttrs::now_ns();
         if let Some(rec) = self.inodes.get_mut(&dir_ino) {
             rec.state.attrs_mut().mtime_ns = now;
@@ -260,6 +335,17 @@ enum OverlayLookup {
     Whiteout,
     OpaqueStop,
     Fallthrough,
+}
+
+enum LookupResolution {
+    Found { ino: InodeId, kind: EntryKind },
+    /// Confirmed absent in memory, and if `Some(sid)`, confirmed absent in immutable `DirShard(sid)`.
+    Absent { checked_base_shard: Option<Hash256> },
+}
+
+enum DirEmptyCheck {
+    NotEmpty,
+    Empty { token: (u64, u64, Option<u64>) },
 }
 
 enum WritableFilePrep {
@@ -313,6 +399,7 @@ impl MountInstance {
             inodes,
             dentries: HashMap::new(),
             parent_of: HashMap::new(),
+            dir_gens: HashMap::new(),
             shard_slots: HashMap::new(),
             next_shard_slot: 1,
             next_synthetic_ino: 2,
@@ -520,6 +607,7 @@ impl MountInstance {
                 if rec.unlinked && rec.nlookup == 0 && rec.open_handles == 0 {
                     if let Some(removed) = g.inodes.remove(&ino) {
                         collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                        g.dir_gens.remove(&ino);
                     }
                 }
             }
@@ -595,6 +683,7 @@ impl MountInstance {
                 if rec.unlinked && rec.nlookup == 0 && rec.open_handles == 0 {
                     if let Some(removed) = g.inodes.remove(&ino) {
                         collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                        g.dir_gens.remove(&ino);
                     }
                 }
             }
@@ -1685,8 +1774,10 @@ impl MountInstance {
         let now = InodeAttrs::now_ns();
         let ino = {
             let mut g = self.inner.write();
-            if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
-                return Err(FsError::NotDir);
+            match g.inodes.get(&parent_ino) {
+                Some(rec) if !rec.unlinked && rec.state.kind() == EntryKind::Dir => {}
+                Some(rec) if !rec.unlinked => return Err(FsError::NotDir),
+                _ => return Err(FsError::NotFound),
             }
             g.alloc_synthetic_ino()
         };
@@ -1694,6 +1785,17 @@ impl MountInstance {
         let attrs = InodeAttrs::file(mode, 0, now);
 
         let mut g = self.inner.write();
+        match g.inodes.get(&parent_ino) {
+            Some(rec) if !rec.unlinked && rec.state.kind() == EntryKind::Dir => {}
+            Some(rec) if !rec.unlinked => {
+                self.scratch.remove_scratch_file(&path);
+                return Err(FsError::NotDir);
+            }
+            _ => {
+                self.scratch.remove_scratch_file(&path);
+                return Err(FsError::NotFound);
+            }
+        }
         if matches!(
             g.resolve_overlay_entry(parent_ino, name),
             OverlayLookup::Found(_)
@@ -1742,8 +1844,10 @@ impl MountInstance {
 
         let now = InodeAttrs::now_ns();
         let mut g = self.inner.write();
-        if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
-            return Err(FsError::NotDir);
+        match g.inodes.get(&parent_ino) {
+            Some(rec) if !rec.unlinked && rec.state.kind() == EntryKind::Dir => {}
+            Some(rec) if !rec.unlinked => return Err(FsError::NotDir),
+            _ => return Err(FsError::NotFound),
         }
         if matches!(
             g.resolve_overlay_entry(parent_ino, name),
@@ -1796,8 +1900,16 @@ impl MountInstance {
 
         let now = InodeAttrs::now_ns();
         let mut g = self.inner.write();
-        if !matches!(g.inodes.get(&parent_ino).map(|r| r.state.kind()), Some(EntryKind::Dir)) {
-            return Err(FsError::NotDir);
+        match g.inodes.get(&parent_ino) {
+            Some(rec) if !rec.unlinked && rec.state.kind() == EntryKind::Dir => {}
+            Some(rec) if !rec.unlinked => return Err(FsError::NotDir),
+            _ => return Err(FsError::NotFound),
+        }
+        if matches!(
+            g.resolve_overlay_entry(parent_ino, name),
+            OverlayLookup::Found(_)
+        ) {
+            return Err(FsError::AlreadyExists);
         }
         let ino = g.alloc_synthetic_ino();
         let attrs = InodeAttrs::symlink(target.len() as u64, now);
@@ -1821,67 +1933,238 @@ impl MountInstance {
         Ok((ino, attrs))
     }
 
+    /// Resolve `(parent_ino, name)` for mutation operations without holding `inner.write()`
+    /// across CAS shard faults. Instantiates the target inode if found in `base_shard`, or
+    /// records the immutable `base_shard` that confirmed its absence.
+    fn lookup_for_mutation(
+        &self,
+        parent_ino: InodeId,
+        name: &[u8],
+    ) -> Result<LookupResolution, FsError> {
+        loop {
+            let base_shard = {
+                let g = self.inner.read();
+                match g.resolve_live_in_memory(parent_ino, name)? {
+                    Ok(Some(ino)) => {
+                        let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+                        return Ok(LookupResolution::Found {
+                            ino,
+                            kind: rec.state.kind(),
+                        });
+                    }
+                    Ok(None) => {
+                        return Ok(LookupResolution::Absent {
+                            checked_base_shard: None,
+                        });
+                    }
+                    Err(sid) => sid,
+                }
+            };
+
+            if lookup_prolly_dir(base_shard, name, self.cas.as_ref())?.is_none() {
+                return Ok(LookupResolution::Absent {
+                    checked_base_shard: Some(base_shard),
+                });
+            }
+
+            match self.lookup(parent_ino, name) {
+                Ok((ino, attrs)) => {
+                    return Ok(LookupResolution::Found {
+                        ino,
+                        kind: attrs.kind,
+                    });
+                }
+                Err(FsError::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Check whether `dir_ino` is empty without holding `inner.write()` across CAS shard scans,
+    /// returning a validation token (`(base_epoch, dir_gen, frozen_gen)`) that must still match
+    /// under `inner.write()` before committing `rmdir` or directory-replacing `rename`.
+    fn check_dir_empty_for_mutation(&self, dir_ino: InodeId) -> Result<DirEmptyCheck, FsError> {
+        let (base_shard, whiteouts, token) = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+            if rec.unlinked {
+                return Err(FsError::NotFound);
+            }
+            let InodeState::Dir { base_shard, .. } = &rec.state else {
+                return Err(FsError::NotDir);
+            };
+            let token = g.dir_state_token(dir_ino);
+            let active_opaque = g.active.opaque_dirs.contains(&dir_ino);
+            let mut active_whiteouts: HashSet<Vec<u8>> = HashSet::new();
+
+            for ((p, name), ent) in &g.active.entries {
+                if *p != dir_ino {
+                    continue;
+                }
+                match ent {
+                    DeltaEntry::Whiteout => {
+                        active_whiteouts.insert(name.clone());
+                    }
+                    DeltaEntry::Present(_) | DeltaEntry::SubtreeBind { .. } => {
+                        return Ok(DirEmptyCheck::NotEmpty);
+                    }
+                }
+            }
+            if active_opaque {
+                return Ok(DirEmptyCheck::Empty { token });
+            }
+
+            let mut all_whiteouts = active_whiteouts;
+            if let Some(ref frozen) = g.frozen {
+                for ((p, name), ent) in &frozen.entries {
+                    if *p != dir_ino || all_whiteouts.contains(name) {
+                        continue;
+                    }
+                    match ent {
+                        DeltaEntry::Whiteout => {
+                            all_whiteouts.insert(name.clone());
+                        }
+                        DeltaEntry::Present(_) | DeltaEntry::SubtreeBind { .. } => {
+                            return Ok(DirEmptyCheck::NotEmpty);
+                        }
+                    }
+                }
+                if frozen.opaque_dirs.contains(&dir_ino) {
+                    return Ok(DirEmptyCheck::Empty { token });
+                }
+            }
+
+            match *base_shard {
+                None => return Ok(DirEmptyCheck::Empty { token }),
+                Some(sid) => (sid, all_whiteouts, token),
+            }
+        };
+
+        let mut cursor = ProllyCursor::new(base_shard, self.cas.as_ref())?;
+        while let Some((leaf, idx)) = cursor.next_entry(self.cas.as_ref())? {
+            let e = leaf.entry(idx);
+            if !whiteouts.contains(e.name) {
+                return Ok(DirEmptyCheck::NotEmpty);
+            }
+        }
+        Ok(DirEmptyCheck::Empty { token })
+    }
+
     pub fn unlink(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), FsError> {
         if self.cfg.read_only {
             return Err(FsError::ReadOnly);
         }
-        let (target_ino, attrs) = self.lookup(parent_ino, name)?;
-        if attrs.kind == EntryKind::Dir {
-            return Err(FsError::IsDir);
-        }
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid filename"))?;
 
-        let mut scratch_to_remove = Vec::new();
-        {
-            let mut g = self.inner.write();
-            g.active
-                .entries
-                .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
-            g.dentries.remove(&(parent_ino, name.to_vec()));
-            g.parent_of.remove(&target_ino);
-            g.active.dirty_inodes.remove(&target_ino);
-            if let Some(rec) = g.inodes.get_mut(&target_ino) {
-                rec.unlinked = true;
-                if rec.nlookup == 0 && rec.open_handles == 0 {
-                    if let Some(removed) = g.inodes.remove(&target_ino) {
-                        collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+        loop {
+            let (target_ino, attrs) = self.lookup(parent_ino, name)?;
+            if attrs.kind == EntryKind::Dir {
+                return Err(FsError::IsDir);
+            }
+
+            let mut scratch_to_remove = Vec::new();
+            {
+                let mut g = self.inner.write();
+                match g.resolve_live_in_memory(parent_ino, name)? {
+                    Ok(Some(live_ino)) if live_ino == target_ino => {
+                        let kind = match g.inodes.get(&live_ino) {
+                            Some(rec) if !rec.unlinked => rec.state.kind(),
+                            _ => return Err(FsError::NotFound),
+                        };
+                        if kind == EntryKind::Dir {
+                            return Err(FsError::IsDir);
+                        }
+                        g.active
+                            .entries
+                            .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
+                        g.dentries.remove(&(parent_ino, name.to_vec()));
+                        if g.parent_of
+                            .get(&live_ino)
+                            .is_some_and(|(p, n)| *p == parent_ino && n.as_slice() == name)
+                        {
+                            g.parent_of.remove(&live_ino);
+                        }
+                        g.active.dirty_inodes.remove(&live_ino);
+                        if let Some(rec) = g.inodes.get_mut(&live_ino) {
+                            rec.unlinked = true;
+                            if rec.nlookup == 0 && rec.open_handles == 0 {
+                                if let Some(removed) = g.inodes.remove(&live_ino) {
+                                    collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                                }
+                            }
+                        }
+                        g.bump_dir_mtime(parent_ino);
                     }
+                    Ok(None) => return Err(FsError::NotFound),
+                    Ok(Some(_)) | Err(_) => continue,
                 }
             }
-            g.bump_dir_mtime(parent_ino);
+            for p in scratch_to_remove {
+                self.scratch.remove_scratch_file(&p);
+            }
+            return Ok(());
         }
-        for p in scratch_to_remove {
-            self.scratch.remove_scratch_file(&p);
-        }
-        Ok(())
     }
 
     pub fn rmdir(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), FsError> {
         if self.cfg.read_only {
             return Err(FsError::ReadOnly);
         }
-        let (target_ino, attrs) = self.lookup(parent_ino, name)?;
-        if attrs.kind != EntryKind::Dir {
-            return Err(FsError::NotDir);
-        }
-        if !self.is_dir_empty(target_ino)? {
-            return Err(FsError::NotEmpty);
-        }
+        validate_entry_name(name).map_err(|_| FsError::InvalidArg("invalid dirname"))?;
 
-        let mut g = self.inner.write();
-        g.active
-            .entries
-            .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
-        g.dentries.remove(&(parent_ino, name.to_vec()));
-        g.parent_of.remove(&target_ino);
-        g.active.dirty_inodes.remove(&target_ino);
-        if let Some(rec) = g.inodes.get_mut(&target_ino) {
-            rec.unlinked = true;
-            if rec.nlookup == 0 && rec.open_handles == 0 {
-                g.inodes.remove(&target_ino);
+        loop {
+            let (target_ino, attrs) = self.lookup(parent_ino, name)?;
+            if attrs.kind != EntryKind::Dir {
+                return Err(FsError::NotDir);
+            }
+            let empty_token = match self.check_dir_empty_for_mutation(target_ino) {
+                Ok(DirEmptyCheck::Empty { token }) => token,
+                Ok(DirEmptyCheck::NotEmpty) => return Err(FsError::NotEmpty),
+                Err(FsError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+
+            let mut g = self.inner.write();
+            match g.resolve_live_in_memory(parent_ino, name)? {
+                Ok(Some(live_ino)) if live_ino == target_ino => {
+                    if live_ino == ROOT_INO {
+                        return Err(FsError::Busy("cannot remove root directory"));
+                    }
+                    let kind = match g.inodes.get(&live_ino) {
+                        Some(rec) if !rec.unlinked => rec.state.kind(),
+                        _ => return Err(FsError::NotFound),
+                    };
+                    if kind != EntryKind::Dir {
+                        return Err(FsError::NotDir);
+                    }
+                    if g.dir_state_token(live_ino) != empty_token {
+                        continue;
+                    }
+                    g.active
+                        .entries
+                        .insert((parent_ino, name.to_vec()), DeltaEntry::Whiteout);
+                    g.dentries.remove(&(parent_ino, name.to_vec()));
+                    if g.parent_of
+                        .get(&live_ino)
+                        .is_some_and(|(p, n)| *p == parent_ino && n.as_slice() == name)
+                    {
+                        g.parent_of.remove(&live_ino);
+                    }
+                    g.active.dirty_inodes.remove(&live_ino);
+                    if let Some(rec) = g.inodes.get_mut(&live_ino) {
+                        rec.unlinked = true;
+                        if rec.nlookup == 0 && rec.open_handles == 0 {
+                            g.inodes.remove(&live_ino);
+                            g.dir_gens.remove(&live_ino);
+                        }
+                    }
+                    g.bump_dir_mtime(parent_ino);
+                    return Ok(());
+                }
+                Ok(None) => return Err(FsError::NotFound),
+                Ok(Some(_)) | Err(_) => continue,
             }
         }
-        g.bump_dir_mtime(parent_ino);
-        Ok(())
     }
 
     /// O(1) directory & file rename with full cycle detection and POSIX replacement checks.
@@ -1898,82 +2181,161 @@ impl MountInstance {
         validate_entry_name(old_name).map_err(|_| FsError::InvalidArg("invalid old_name"))?;
         validate_entry_name(new_name).map_err(|_| FsError::InvalidArg("invalid new_name"))?;
 
-        let (src_ino, src_attrs) = self.lookup(old_parent, old_name)?;
-        if old_parent == new_parent && old_name == new_name {
-            return Ok(());
-        }
-
-        // Check destination outside lock if present.
-        let dst_opt = match self.lookup(new_parent, new_name) {
-            Ok(v) => Some(v),
-            Err(FsError::NotFound) => None,
-            Err(e) => return Err(e),
-        };
-        if let Some((dst_ino, dst_attrs)) = dst_opt {
-            if dst_ino == src_ino {
+        loop {
+            let (src_ino, src_attrs) = self.lookup(old_parent, old_name)?;
+            if old_parent == new_parent && old_name == new_name {
                 return Ok(());
             }
-            if src_attrs.kind == EntryKind::Dir && dst_attrs.kind != EntryKind::Dir {
-                return Err(FsError::NotDir);
-            }
-            if src_attrs.kind != EntryKind::Dir && dst_attrs.kind == EntryKind::Dir {
-                return Err(FsError::IsDir);
-            }
-            if dst_attrs.kind == EntryKind::Dir && !self.is_dir_empty(dst_ino)? {
-                return Err(FsError::NotEmpty);
-            }
-        }
 
-        let mut scratch_to_remove = Vec::new();
-        {
-            let mut g = self.inner.write();
-            if src_attrs.kind == EntryKind::Dir && g.is_ancestor(src_ino, new_parent) {
-                return Err(FsError::InvalidArg("cannot rename directory into its own descendant"));
-            }
-
-            if let Some((dst_ino, _)) = dst_opt {
-                g.parent_of.remove(&dst_ino);
-                g.active.dirty_inodes.remove(&dst_ino);
-                if let Some(rec) = g.inodes.get_mut(&dst_ino) {
-                    rec.unlinked = true;
-                    if rec.nlookup == 0 && rec.open_handles == 0 {
-                        if let Some(removed) = g.inodes.remove(&dst_ino) {
-                            collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+            let dst_res = self.lookup_for_mutation(new_parent, new_name)?;
+            let mut dst_empty_token: Option<(u64, u64, Option<u64>)> = None;
+            if let LookupResolution::Found {
+                ino: dst_ino,
+                kind: dst_kind,
+            } = dst_res
+            {
+                if dst_ino == src_ino {
+                    // Revalidate same-inode identity under write lock before returning.
+                } else {
+                    if src_attrs.kind == EntryKind::Dir && dst_kind != EntryKind::Dir {
+                        return Err(FsError::NotDir);
+                    }
+                    if src_attrs.kind != EntryKind::Dir && dst_kind == EntryKind::Dir {
+                        return Err(FsError::IsDir);
+                    }
+                    if dst_kind == EntryKind::Dir {
+                        match self.check_dir_empty_for_mutation(dst_ino) {
+                            Ok(DirEmptyCheck::Empty { token }) => {
+                                dst_empty_token = Some(token);
+                            }
+                            Ok(DirEmptyCheck::NotEmpty) => return Err(FsError::NotEmpty),
+                            Err(FsError::NotFound) => continue,
+                            Err(e) => return Err(e),
                         }
                     }
                 }
             }
 
-            g.active
-                .entries
-                .insert((old_parent, old_name.to_vec()), DeltaEntry::Whiteout);
-            g.dentries.remove(&(old_parent, old_name.to_vec()));
+            let mut scratch_to_remove = Vec::new();
+            {
+                let mut g = self.inner.write();
 
-            let new_entry = match &g.inodes.get(&src_ino).map(|r| &r.state) {
-                Some(InodeState::Dir {
-                    base_shard: Some(sid),
-                    ..
-                }) => DeltaEntry::SubtreeBind {
-                    ino: src_ino,
-                    shard_id: *sid,
-                },
-                _ => DeltaEntry::Present(src_ino),
-            };
-            g.active
-                .entries
-                .insert((new_parent, new_name.to_vec()), new_entry);
-            g.dentries.insert((new_parent, new_name.to_vec()), src_ino);
-            g.parent_of.insert(src_ino, (new_parent, new_name.to_vec()));
-            g.active.dirty_inodes.insert(src_ino);
-            g.bump_dir_mtime(old_parent);
-            if new_parent != old_parent {
-                g.bump_dir_mtime(new_parent);
+                // 1. Revalidate live source under write lock.
+                let live_src = match g.resolve_live_in_memory(old_parent, old_name)? {
+                    Ok(Some(ino)) if ino == src_ino => ino,
+                    Ok(None) => return Err(FsError::NotFound),
+                    Ok(Some(_)) | Err(_) => continue,
+                };
+                if live_src == ROOT_INO {
+                    return Err(FsError::Busy("cannot rename root directory"));
+                }
+                let live_src_kind = match g.inodes.get(&live_src) {
+                    Some(rec) if !rec.unlinked => rec.state.kind(),
+                    _ => return Err(FsError::NotFound),
+                };
+                if live_src_kind != src_attrs.kind {
+                    continue;
+                }
+
+                // 2. Revalidate live destination under write lock.
+                let live_dst = match dst_res {
+                    LookupResolution::Found {
+                        ino: expected_dst,
+                        kind: expected_dst_kind,
+                    } => match g.resolve_live_in_memory(new_parent, new_name)? {
+                        Ok(Some(ino)) if ino == expected_dst => {
+                            let kind = match g.inodes.get(&ino) {
+                                Some(rec) if !rec.unlinked => rec.state.kind(),
+                                _ => continue,
+                            };
+                            if kind != expected_dst_kind {
+                                continue;
+                            }
+                            if ino == live_src {
+                                return Ok(());
+                            }
+                            if live_src_kind == EntryKind::Dir && kind != EntryKind::Dir {
+                                return Err(FsError::NotDir);
+                            }
+                            if live_src_kind != EntryKind::Dir && kind == EntryKind::Dir {
+                                return Err(FsError::IsDir);
+                            }
+                            if kind == EntryKind::Dir {
+                                let Some(token) = dst_empty_token else {
+                                    continue;
+                                };
+                                if g.dir_state_token(ino) != token {
+                                    continue;
+                                }
+                            }
+                            Some(ino)
+                        }
+                        _ => continue,
+                    },
+                    LookupResolution::Absent { checked_base_shard } => {
+                        match g.resolve_live_in_memory(new_parent, new_name)? {
+                            Ok(None) => None,
+                            Err(cur_sid) if checked_base_shard == Some(cur_sid) => None,
+                            _ => continue,
+                        }
+                    }
+                };
+
+                // 3. Verify live ancestry & reject cycles on the same locked state.
+                g.check_rename_ancestry(live_src, live_src_kind == EntryKind::Dir, new_parent)?;
+
+                // 4. Commit atomically.
+                if let Some(dst_ino) = live_dst {
+                    if g.parent_of
+                        .get(&dst_ino)
+                        .is_some_and(|(p, n)| *p == new_parent && n.as_slice() == new_name)
+                    {
+                        g.parent_of.remove(&dst_ino);
+                    }
+                    g.active.dirty_inodes.remove(&dst_ino);
+                    if let Some(rec) = g.inodes.get_mut(&dst_ino) {
+                        rec.unlinked = true;
+                        if rec.nlookup == 0 && rec.open_handles == 0 {
+                            if let Some(removed) = g.inodes.remove(&dst_ino) {
+                                collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                                g.dir_gens.remove(&dst_ino);
+                            }
+                        }
+                    }
+                }
+
+                g.active
+                    .entries
+                    .insert((old_parent, old_name.to_vec()), DeltaEntry::Whiteout);
+                g.dentries.remove(&(old_parent, old_name.to_vec()));
+
+                let new_entry = match g.inodes.get(&live_src).map(|r| &r.state) {
+                    Some(InodeState::Dir {
+                        base_shard: Some(sid),
+                        ..
+                    }) => DeltaEntry::SubtreeBind {
+                        ino: live_src,
+                        shard_id: *sid,
+                    },
+                    _ => DeltaEntry::Present(live_src),
+                };
+                g.active
+                    .entries
+                    .insert((new_parent, new_name.to_vec()), new_entry);
+                g.dentries.insert((new_parent, new_name.to_vec()), live_src);
+                g.parent_of
+                    .insert(live_src, (new_parent, new_name.to_vec()));
+                g.active.dirty_inodes.insert(live_src);
+                g.bump_dir_mtime(old_parent);
+                if new_parent != old_parent {
+                    g.bump_dir_mtime(new_parent);
+                }
             }
+            for p in scratch_to_remove {
+                self.scratch.remove_scratch_file(&p);
+            }
+            return Ok(());
         }
-        for p in scratch_to_remove {
-            self.scratch.remove_scratch_file(&p);
-        }
-        Ok(())
     }
 
     /// Pin a merged, mutation-stable `DirHandle` for `dir_ino` with `.` (1) and `..` (2).
@@ -2100,15 +2462,28 @@ impl MountInstance {
         Ok(DirHandle { entries })
     }
 
-    fn is_dir_empty(&self, dir_ino: InodeId) -> Result<bool, FsError> {
-        let handle = self.opendir(dir_ino)?;
-        // Only `.` and `..` means empty!
-        Ok(handle.entries.len() <= 2)
-    }
-
     /// Phase 1 of `SNAPSHOT`: Seal `active` into an immutable `FrozenLayer` via private
     /// `FICLONE` scratch clones (NO `fsync` under lock!), and immediately install an empty `active`.
     pub fn seal_snapshot(&self) -> Result<Arc<FrozenLayer>, FsError> {
+        struct PartialFrozenInodes(HashMap<InodeId, FrozenInode>);
+        impl Drop for PartialFrozenInodes {
+            fn drop(&mut self) {
+                for fi in self.0.values() {
+                    match fi {
+                        FrozenInode::FileScratch { clone_path, .. } => {
+                            let _ = std::fs::remove_file(clone_path);
+                        }
+                        FrozenInode::FileChunked { dirty_chunks, .. } => {
+                            for (_, p) in dirty_chunks.values() {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // Quiesce in-flight `write`/`write_chunked`/`truncate` calls so clones never capture
         // half-done writes or mismatched `attrs.size`.
         let _io_guard = self.io_gate.write();
@@ -2151,7 +2526,7 @@ impl MountInstance {
             }
         }
 
-        let mut frozen_inodes: HashMap<InodeId, FrozenInode> = HashMap::new();
+        let mut partial_frozen = PartialFrozenInodes(HashMap::new());
         let mut unlinked_set: HashSet<InodeId> = HashSet::new();
         for ino in needed_inodes {
             let Some(rec) = g.inodes.get(&ino) else {
@@ -2212,9 +2587,17 @@ impl MountInstance {
                         let mut cloned_chunks = HashMap::with_capacity(dirty_chunks.len());
                         for (&cidx, (cf, _)) in dirty_chunks {
                             let clen = cf.metadata()?.len();
-                            let (c_file, c_path, _, _) =
-                                self.scratch.clone_from_file("snapc", ino, cf, clen)?;
-                            cloned_chunks.insert(cidx, (c_file, c_path));
+                            match self.scratch.clone_from_file("snapc", ino, cf, clen) {
+                                Ok((c_file, c_path, _, _)) => {
+                                    cloned_chunks.insert(cidx, (c_file, c_path));
+                                }
+                                Err(e) => {
+                                    for (_, p) in cloned_chunks.values() {
+                                        let _ = std::fs::remove_file(p);
+                                    }
+                                    return Err(FsError::Io(e));
+                                }
+                            }
                         }
                         FrozenInode::FileChunked {
                             base_extent: Arc::clone(base_extent),
@@ -2226,9 +2609,10 @@ impl MountInstance {
                     }
                 },
             };
-            frozen_inodes.insert(ino, fi);
+            partial_frozen.0.insert(ino, fi);
         }
 
+        let frozen_inodes = std::mem::take(&mut partial_frozen.0);
         let sealed_active = std::mem::take(&mut g.active);
         let frozen = Arc::new(FrozenLayer {
             base_epoch,
@@ -2245,11 +2629,94 @@ impl MountInstance {
         Ok(frozen)
     }
 
+    /// Roll back an in-flight sealed snapshot matching `frozen_gen`, merging `frozen` back
+    /// under `active` (preserving post-seal active mutations and never resurrecting unlinked
+    /// inodes) and clearing `g.frozen` so subsequent snapshots are not wedged.
+    pub fn abort_snapshot(&self, frozen_gen: u64) -> bool {
+        let old_frozen = {
+            let _io_guard = self.io_gate.write();
+            let mut g = self.inner.write();
+            if !g
+                .frozen
+                .as_ref()
+                .is_some_and(|f| f.frozen_gen == frozen_gen)
+            {
+                return false;
+            }
+            let frozen = g.frozen.take().expect("checked above");
+
+            // 1. Merge `frozen.entries` UNDER `g.active.entries` BEFORE merging `frozen.opaque_dirs`
+            //    so pre-seal entries inside a pre-seal opaque dir are preserved while entries
+            //    shadowed by post-seal active mutations or post-seal opaque dirs stay masked.
+            for ((parent_ino, name), entry) in &frozen.entries {
+                if g.active.opaque_dirs.contains(parent_ino) {
+                    continue;
+                }
+                if !g.inodes.get(parent_ino).is_some_and(|r| !r.unlinked) {
+                    continue;
+                }
+                let key = (*parent_ino, name.clone());
+                if g.active.entries.contains_key(&key) {
+                    continue;
+                }
+                match entry {
+                    DeltaEntry::Whiteout => {
+                        g.active.entries.insert(key, DeltaEntry::Whiteout);
+                    }
+                    DeltaEntry::Present(ino) => {
+                        if g.inodes.get(ino).is_some_and(|r| !r.unlinked) {
+                            g.active.entries.insert(key, DeltaEntry::Present(*ino));
+                        }
+                    }
+                    DeltaEntry::SubtreeBind { ino, shard_id } => {
+                        if let Some(rec) = g.inodes.get(ino).filter(|r| !r.unlinked) {
+                            let cur_shard = match &rec.state {
+                                InodeState::Dir {
+                                    base_shard: Some(sid),
+                                    ..
+                                } => *sid,
+                                _ => *shard_id,
+                            };
+                            g.active.entries.insert(
+                                key,
+                                DeltaEntry::SubtreeBind {
+                                    ino: *ino,
+                                    shard_id: cur_shard,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Merge surviving `frozen.opaque_dirs` into `g.active.opaque_dirs`.
+            for &dir_ino in &frozen.opaque_dirs {
+                if g.inodes.get(&dir_ino).is_some_and(|r| !r.unlinked) {
+                    g.active.opaque_dirs.insert(dir_ino);
+                }
+            }
+
+            // 3. Merge surviving `frozen.dirty_inodes` into `g.active.dirty_inodes`.
+            for &ino in &frozen.dirty_inodes {
+                if g.inodes.get(&ino).is_some_and(|r| !r.unlinked) {
+                    g.active.dirty_inodes.insert(ino);
+                }
+            }
+
+            g.dirty_gen = g.dirty_gen.wrapping_add(1);
+            frozen
+        };
+        // Drop `old_frozen` outside locks so `FrozenLayer::drop` cleans up private scratch clones
+        // without holding `io_gate` or `inner`.
+        drop(old_frozen);
+        true
+    }
+
     /// Phase 3 of `SNAPSHOT`: Atomically commit a `RebasePlan`, preserving exact `st_ino`
     /// and keeping any post-seal `active` mutations untouched.
     pub fn advance_base(&self, plan: RebasePlan) -> Result<bool, FsError> {
         let mut old_scratch_paths = Vec::new();
-        {
+        let old_frozen = {
             let mut g = self.inner.write();
             let Some(ref frozen) = g.frozen else {
                 return Ok(false);
@@ -2261,7 +2728,7 @@ impl MountInstance {
             g.base_root = plan.new_base_root;
             g.base_epoch += 1;
 
-            for (dir_ino, new_shard) in plan.dir_rebases {
+            for (&dir_ino, &new_shard) in &plan.dir_rebases {
                 let still_dirty = g.active.dirty_inodes.contains(&dir_ino);
                 if let Some(rec) = g.inodes.get_mut(&dir_ino) {
                     if let InodeState::Dir {
@@ -2274,6 +2741,16 @@ impl MountInstance {
                         if !still_dirty {
                             *meta_dirty = false;
                         }
+                    }
+                }
+            }
+
+            // Keep any post-seal `SubtreeBind` entries in `active` in sync with rebased directory
+            // shards so a subsequent snapshot cannot roll a renamed directory back to its pre-rebase shard.
+            for entry in g.active.entries.values_mut() {
+                if let DeltaEntry::SubtreeBind { ino, shard_id } = entry {
+                    if let Some(&new_shard) = plan.dir_rebases.get(ino) {
+                        *shard_id = new_shard;
                     }
                 }
             }
@@ -2353,8 +2830,9 @@ impl MountInstance {
                 }
             }
 
-            g.frozen = None;
-        }
+            g.frozen.take()
+        };
+        drop(old_frozen);
         for p in old_scratch_paths {
             self.scratch.remove_scratch_file(&p);
         }
@@ -2363,14 +2841,30 @@ impl MountInstance {
 
     /// Execute the full 3-phase `SNAPSHOT` (seal -> async materialize -> atomic `ADVANCE_BASE`).
     pub fn snapshot(&self, pin_name: Option<&str>) -> Result<SnapshotResult, FsError> {
+        if let Some(name) = pin_name {
+            merklefs_cas::validate_root_name(name)?;
+        }
+
         let t0 = Instant::now();
         let frozen = self.seal_snapshot()?;
+        let frozen_gen = frozen.frozen_gen;
         let seal_us = t0.elapsed().as_micros() as u64;
 
         let t1 = Instant::now();
-        let plan = materialize_snapshot(self.cas.as_ref(), &frozen)?;
+        let plan = match materialize_snapshot(self.cas.as_ref(), &frozen) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.abort_snapshot(frozen_gen);
+                drop(frozen);
+                return Err(e);
+            }
+        };
         if let Some(name) = pin_name {
-            self.cas.pin_root(name, plan.new_base_root)?;
+            if let Err(e) = self.cas.pin_root(name, plan.new_base_root) {
+                self.abort_snapshot(frozen_gen);
+                drop(frozen);
+                return Err(FsError::Cas(e));
+            }
         }
         let materialize_us = t1.elapsed().as_micros() as u64;
 
@@ -2378,7 +2872,21 @@ impl MountInstance {
         let changed_files = plan.changed_files;
 
         let t2 = Instant::now();
-        self.advance_base(plan)?;
+        let advanced = match self.advance_base(plan) {
+            Ok(v) => v,
+            Err(e) => {
+                self.abort_snapshot(frozen_gen);
+                drop(frozen);
+                return Err(e);
+            }
+        };
+        if !advanced {
+            self.abort_snapshot(frozen_gen);
+            drop(frozen);
+            return Err(FsError::Busy(
+                "snapshot base advanced or aborted concurrently",
+            ));
+        }
         let advance_us = t2.elapsed().as_micros() as u64;
 
         Ok(SnapshotResult {
@@ -2403,61 +2911,131 @@ impl MountInstance {
         if rel_path.is_empty() {
             return Err(FsError::InvalidArg("swap_subtree path must not be empty"));
         }
+        for &comp in rel_path {
+            validate_entry_name(comp).map_err(|_| FsError::InvalidArg("invalid path component"))?;
+        }
         // Validate new shard exists before mutating mount state.
         let _ = self.cas.ensure_dir_shard(new_shard_id)?;
 
-        // Resolve parent path outside write-lock.
-        let mut parent_ino = ROOT_INO;
-        for &comp in &rel_path[..rel_path.len() - 1] {
-            let (child_ino, attrs) = self.lookup(parent_ino, comp)?;
-            if attrs.kind != EntryKind::Dir {
-                return Err(FsError::NotDir);
-            }
-            parent_ino = child_ino;
-        }
         let leaf_name = rel_path[rel_path.len() - 1];
-        validate_entry_name(leaf_name).map_err(|_| FsError::InvalidArg("invalid leaf name"))?;
-
-        let old_target = self.lookup(parent_ino, leaf_name).ok().map(|(i, _)| i);
-
-        let now = InodeAttrs::now_ns();
-        let mut g = self.inner.write();
-        if let Some(old_ino) = old_target {
-            g.parent_of.remove(&old_ino);
-            g.active.dirty_inodes.remove(&old_ino);
-            if let Some(rec) = g.inodes.get_mut(&old_ino) {
-                rec.unlinked = true;
+        loop {
+            // Resolve parent chain and existing leaf outside write-lock.
+            let mut chain: Vec<(InodeId, &[u8], InodeId)> = Vec::with_capacity(rel_path.len() - 1);
+            let mut parent_ino = ROOT_INO;
+            for &comp in &rel_path[..rel_path.len() - 1] {
+                let (child_ino, attrs) = self.lookup(parent_ino, comp)?;
+                if attrs.kind != EntryKind::Dir {
+                    return Err(FsError::NotDir);
+                }
+                chain.push((parent_ino, comp, child_ino));
+                parent_ino = child_ino;
             }
+
+            let leaf_res = match self.lookup_for_mutation(parent_ino, leaf_name) {
+                Ok(r) => r,
+                Err(FsError::NotFound) if !chain.is_empty() => continue,
+                Err(e) => return Err(e),
+            };
+
+            let now = InodeAttrs::now_ns();
+            let mut scratch_to_remove = Vec::new();
+            let new_ino = {
+                let mut g = self.inner.write();
+
+                // Revalidate the entire parent chain under write lock.
+                let mut chain_valid = true;
+                for &(p, comp, expected_child) in &chain {
+                    match g.resolve_live_in_memory(p, comp) {
+                        Ok(Ok(Some(live_child))) if live_child == expected_child => {
+                            if !matches!(
+                                g.inodes.get(&live_child).filter(|r| !r.unlinked).map(|r| r.state.kind()),
+                                Some(EntryKind::Dir)
+                            ) {
+                                chain_valid = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            chain_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !chain_valid {
+                    continue;
+                }
+
+                // Revalidate the leaf binding under write lock.
+                let live_old_target = match leaf_res {
+                    LookupResolution::Found { ino: old_ino, .. } => {
+                        match g.resolve_live_in_memory(parent_ino, leaf_name)? {
+                            Ok(Some(live_old)) if live_old == old_ino => Some(live_old),
+                            _ => continue,
+                        }
+                    }
+                    LookupResolution::Absent { checked_base_shard } => {
+                        match g.resolve_live_in_memory(parent_ino, leaf_name)? {
+                            Ok(None) => None,
+                            Err(cur_sid) if checked_base_shard == Some(cur_sid) => None,
+                            _ => continue,
+                        }
+                    }
+                };
+
+                if let Some(old_ino) = live_old_target {
+                    if g.parent_of
+                        .get(&old_ino)
+                        .is_some_and(|(p, n)| *p == parent_ino && n.as_slice() == leaf_name)
+                    {
+                        g.parent_of.remove(&old_ino);
+                    }
+                    g.active.dirty_inodes.remove(&old_ino);
+                    if let Some(rec) = g.inodes.get_mut(&old_ino) {
+                        rec.unlinked = true;
+                        if rec.nlookup == 0 && rec.open_handles == 0 {
+                            if let Some(removed) = g.inodes.remove(&old_ino) {
+                                collect_scratch_paths(&removed.state, &mut scratch_to_remove);
+                                g.dir_gens.remove(&old_ino);
+                            }
+                        }
+                    }
+                }
+
+                let new_ino = g.alloc_synthetic_ino();
+                g.inodes.insert(
+                    new_ino,
+                    InodeRecord::new(
+                        new_ino,
+                        InodeState::Dir {
+                            base_shard: Some(new_shard_id),
+                            attrs: InodeAttrs::dir(0o755, now),
+                            meta_dirty: false,
+                        },
+                    ),
+                );
+                g.active.entries.insert(
+                    (parent_ino, leaf_name.to_vec()),
+                    DeltaEntry::SubtreeBind {
+                        ino: new_ino,
+                        shard_id: new_shard_id,
+                    },
+                );
+                g.dentries.insert((parent_ino, leaf_name.to_vec()), new_ino);
+                g.parent_of
+                    .insert(new_ino, (parent_ino, leaf_name.to_vec()));
+                g.bump_dir_mtime(parent_ino);
+                new_ino
+            };
+
+            for p in scratch_to_remove {
+                self.scratch.remove_scratch_file(&p);
+            }
+            return Ok(SwapResult {
+                parent_ino,
+                leaf_name: leaf_name.to_vec(),
+                new_subtree_ino: new_ino,
+            });
         }
-
-        let new_ino = g.alloc_synthetic_ino();
-        g.inodes.insert(
-            new_ino,
-            InodeRecord::new(
-                new_ino,
-                InodeState::Dir {
-                    base_shard: Some(new_shard_id),
-                    attrs: InodeAttrs::dir(0o755, now),
-                    meta_dirty: false,
-                },
-            ),
-        );
-        g.active.entries.insert(
-            (parent_ino, leaf_name.to_vec()),
-            DeltaEntry::SubtreeBind {
-                ino: new_ino,
-                shard_id: new_shard_id,
-            },
-        );
-        g.dentries.insert((parent_ino, leaf_name.to_vec()), new_ino);
-        g.parent_of.insert(new_ino, (parent_ino, leaf_name.to_vec()));
-        g.bump_dir_mtime(parent_ino);
-
-        Ok(SwapResult {
-            parent_ino,
-            leaf_name: leaf_name.to_vec(),
-            new_subtree_ino: new_ino,
-        })
     }
 
     /// Record a `root_shard_id` that is known to have a validated trigram index so subsequent
