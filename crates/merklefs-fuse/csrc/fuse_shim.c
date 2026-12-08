@@ -72,8 +72,14 @@ static void fill_stat(const mk_stat_t *src, struct stat *dst) {
     dst->st_size = (off_t)src->size;
     dst->st_blksize = 4096;
     dst->st_blocks = (blkcnt_t)((src->size + 511) / 512);
-    dst->st_mtim.tv_sec = src->mtime_ns / 1000000000LL;
-    dst->st_mtim.tv_nsec = src->mtime_ns % 1000000000LL;
+    int64_t sec = src->mtime_ns / 1000000000LL;
+    int64_t nsec = src->mtime_ns % 1000000000LL;
+    if (nsec < 0) {
+        nsec += 1000000000LL;
+        sec -= 1;
+    }
+    dst->st_mtim.tv_sec = (time_t)sec;
+    dst->st_mtim.tv_nsec = (long)nsec;
     dst->st_atim = dst->st_mtim;
     dst->st_ctim = dst->st_mtim;
 }

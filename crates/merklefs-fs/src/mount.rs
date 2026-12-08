@@ -364,6 +364,8 @@ pub struct MountInstance {
     /// Per-inode serialization for file data mutations (`write` / `write_chunked` / `truncate`).
     /// Strict lock order: `io_gate` -> per-inode lock -> `inner` (`inode_io_locks` is a leaf lock).
     inode_io_locks: Mutex<HashMap<InodeId, Weak<Mutex<()>>>>,
+    /// Optional frontend callback invoked outside locks when `advance_base` promotes file inodes.
+    invalidation_hook: Mutex<Option<Arc<dyn Fn(&[InodeId]) + Send + Sync>>>,
     cow_reflinks: AtomicU64,
     cow_copies: AtomicU64,
 }
@@ -412,9 +414,16 @@ impl MountInstance {
             inner: RwLock::new(inner),
             io_gate: RwLock::new(()),
             inode_io_locks: Mutex::new(HashMap::new()),
+            invalidation_hook: Mutex::new(None),
             cow_reflinks: AtomicU64::new(0),
             cow_copies: AtomicU64::new(0),
         }))
+    }
+
+    /// Register or clear a frontend invalidation callback invoked (outside mount locks)
+    /// whenever `advance_base` promotes file inodes to new base backings.
+    pub fn set_invalidation_hook(&self, hook: Option<Arc<dyn Fn(&[InodeId]) + Send + Sync>>) {
+        *self.invalidation_hook.lock() = hook;
     }
 
     fn inode_io_lock(&self, ino: InodeId) -> Arc<Mutex<()>> {
@@ -846,14 +855,31 @@ impl MountInstance {
                 return Ok(None);
             };
             let mut g = self.inner.write();
-            if let Some(rec) = g.inodes.get_mut(&ino) {
+            let Some(rec) = g.inodes.get_mut(&ino) else {
+                return Err(FsError::NotFound);
+            };
+            if !rec.unlinked
+                && matches!(
+                    &rec.state,
+                    InodeState::File {
+                        backing: FileBacking::BaseBlob {
+                            content_id: cur_id,
+                            size: cur_size,
+                        },
+                        ..
+                    } if *cur_id == content_id && *cur_size == size
+                )
+            {
                 rec.open_handles += 1;
+                return Ok(Some(OpenFileBacking::CasBlob {
+                    cas_fd,
+                    content_id,
+                    size,
+                }));
             }
-            return Ok(Some(OpenFileBacking::CasBlob {
-                cas_fd,
-                content_id,
-                size,
-            }));
+            // Backing changed concurrently (e.g., CoW to DirtyScratch, advance_base, or unlink);
+            // fall through to `open_handle`.
+            return Ok(None);
         }
         self.open_handle(ino, false, false).map(Some)
     }
@@ -955,6 +981,34 @@ impl MountInstance {
             g.active.dirty_inodes.insert(ino);
         }
         Ok(live_attrs)
+    }
+
+    /// Flush dirty file data (`datasync == true` -> `fdatasync`, `false` -> `fsync`) on live
+    /// scratch or dirty chunk fds outside the mount lock. Immutable base files return `Ok(())`.
+    pub fn fsync(&self, ino: InodeId, datasync: bool) -> Result<(), FsError> {
+        let files_to_sync: Vec<Arc<File>> = {
+            let g = self.inner.read();
+            let rec = g.inodes.get(&ino).ok_or(FsError::NotFound)?;
+            match &rec.state {
+                InodeState::File { backing, .. } => match backing {
+                    FileBacking::DirtyScratch { file, .. } => vec![Arc::clone(file)],
+                    FileBacking::Chunked { dirty_chunks, .. } => {
+                        dirty_chunks.values().map(|(f, _)| Arc::clone(f)).collect()
+                    }
+                    FileBacking::BaseInline { .. } | FileBacking::BaseBlob { .. } => Vec::new(),
+                },
+                InodeState::Dir { .. } | InodeState::Symlink { .. } => Vec::new(),
+            }
+        };
+
+        for file in files_to_sync {
+            if datasync {
+                file.sync_data()?;
+            } else {
+                file.sync_all()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn read(&self, ino: InodeId, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
@@ -2716,6 +2770,7 @@ impl MountInstance {
     /// and keeping any post-seal `active` mutations untouched.
     pub fn advance_base(&self, plan: RebasePlan) -> Result<bool, FsError> {
         let mut old_scratch_paths = Vec::new();
+        let mut promoted_file_inos = Vec::new();
         let old_frozen = {
             let mut g = self.inner.write();
             let Some(ref frozen) = g.frozen else {
@@ -2813,6 +2868,7 @@ impl MountInstance {
                             )
                         }
                     };
+                    promoted_file_inos.push(file_ino);
                     if rec.open_handles == 0 {
                         collect_scratch_paths(&old_state, &mut old_scratch_paths);
                     }
@@ -2835,6 +2891,12 @@ impl MountInstance {
         drop(old_frozen);
         for p in old_scratch_paths {
             self.scratch.remove_scratch_file(&p);
+        }
+        if !promoted_file_inos.is_empty() {
+            let hook = self.invalidation_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(&promoted_file_inos);
+            }
         }
         Ok(true)
     }

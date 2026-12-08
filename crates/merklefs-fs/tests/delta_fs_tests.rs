@@ -2510,3 +2510,145 @@ fn concurrent_unlink_rmdir_rename_swap_subtree_prevent_toctou_corruption() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn fsync_syncs_scratch_chunked_and_base_files() {
+    let tmp = temp_dir("fsync-unit");
+    let cas = CasStore::open(CasConfig::new(tmp.join("cas")), Arc::new(NoopFetcher)).unwrap();
+
+    let blob_data = vec![0x42u8; 32 * 1024];
+    let blob_id = cas.put_blob_bytes_local(&blob_data).unwrap();
+
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let c0 = cas.put_blob_bytes_local(&vec![0xAAu8; cs]).unwrap();
+    let c1 = cas.put_blob_bytes_local(&vec![0xBBu8; cs]).unwrap();
+    let chunked_size = (cs as u64) * 2;
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(chunked_size, DEFAULT_CHUNK_SIZE, &[c0, c1]).unwrap();
+    cas.put_extent_shard_local(ext_bytes).unwrap();
+
+    let root = build_prolly_dir(
+        &[
+            DirEntryInput::file_inline(b"inline.txt".to_vec(), 0o644, 1, b"hi".to_vec()),
+            DirEntryInput::file_blob(
+                b"blob.bin".to_vec(),
+                0o644,
+                blob_data.len() as u64,
+                1,
+                blob_id,
+            ),
+            DirEntryInput::file_chunked(b"chunked.bin".to_vec(), 0o644, chunked_size, 1, ext_id),
+        ],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "fsync-unit".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    let (inline_ino, _) = mnt.lookup(ROOT_INO, b"inline.txt").unwrap();
+    let (blob_ino, _) = mnt.lookup(ROOT_INO, b"blob.bin").unwrap();
+    let (chunked_ino, _) = mnt.lookup(ROOT_INO, b"chunked.bin").unwrap();
+
+    // Immutable base files succeed without error.
+    mnt.fsync(inline_ino, true).unwrap();
+    mnt.fsync(inline_ino, false).unwrap();
+    mnt.fsync(blob_ino, true).unwrap();
+    mnt.fsync(blob_ino, false).unwrap();
+    mnt.fsync(chunked_ino, true).unwrap();
+    mnt.fsync(chunked_ino, false).unwrap();
+
+    // CoW regular file (DirtyScratch) syncs cleanly.
+    mnt.write(blob_ino, 0, b"dirty-scratch-data").unwrap();
+    mnt.fsync(blob_ino, true).unwrap();
+    mnt.fsync(blob_ino, false).unwrap();
+
+    // Dirty chunked file (dirty_chunks across two chunks) syncs cleanly.
+    mnt.write(chunked_ino, 0, b"chunk0-dirty").unwrap();
+    mnt.write(chunked_ino, cs as u64, b"chunk1-dirty").unwrap();
+    mnt.fsync(chunked_ino, true).unwrap();
+    mnt.fsync(chunked_ino, false).unwrap();
+
+    // Unknown inode returns NotFound.
+    assert!(matches!(mnt.fsync(999_999, false), Err(FsError::NotFound)));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn try_open_handle_local_only_revalidates_base_blob_under_write_lock() {
+    use merklefs_fs::OpenFileBacking;
+    use std::sync::Barrier;
+
+    let tmp = temp_dir("local-open-race");
+    let cas = CasStore::open(CasConfig::new(tmp.join("cas")), Arc::new(NoopFetcher)).unwrap();
+    let payload = vec![0x5Au8; 32 * 1024];
+    let blob_id = cas.put_blob_bytes_local(&payload).unwrap();
+
+    for round in 0..40u32 {
+        let root = build_prolly_dir(
+            &[DirEntryInput::file_blob(
+                b"race.bin".to_vec(),
+                0o644,
+                payload.len() as u64,
+                1,
+                blob_id,
+            )],
+            cas.as_ref(),
+        )
+        .unwrap();
+        let mnt = MountInstance::new(
+            MountConfig {
+                mount_id: format!("open-race-{round}"),
+                root_shard_id: root,
+                scratch_root: tmp.join("scratch"),
+                read_only: false,
+            },
+            Arc::clone(&cas),
+        )
+        .unwrap();
+        let (ino, _) = mnt.lookup(ROOT_INO, b"race.bin").unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mnt);
+        let b1 = Arc::clone(&barrier);
+        let t_write = thread::spawn(move || {
+            b1.wait();
+            m1.write(ino, 0, b"COW_NOW!").unwrap();
+        });
+        let m2 = Arc::clone(&mnt);
+        let b2 = Arc::clone(&barrier);
+        let t_open = thread::spawn(move || {
+            b2.wait();
+            if let Some(backing) = m2.try_open_handle_local_only(ino, false, false).unwrap() {
+                drop(backing);
+                m2.release_handle(ino);
+            }
+        });
+        t_write.join().unwrap();
+        t_open.join().unwrap();
+
+        // After CoW completed, try_open_handle_local_only MUST NOT return CasBlob!
+        let post = mnt.try_open_handle_local_only(ino, false, false).unwrap();
+        match post {
+            Some(OpenFileBacking::DirtyScratch { .. }) => mnt.release_handle(ino),
+            None => {}
+            Some(OpenFileBacking::CasBlob { .. }) => {
+                mnt.release_handle(ino);
+                panic!("round {round}: try_open_handle_local_only returned stale CasBlob after CoW");
+            }
+            Some(_) => mnt.release_handle(ino),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+
