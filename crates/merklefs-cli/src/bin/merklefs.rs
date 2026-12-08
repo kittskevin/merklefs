@@ -131,6 +131,17 @@ fn main() {
                         auth_token = Some(rest[i + 1].clone());
                         i += 2;
                     }
+                    "--auth-token-file" if i + 1 < rest.len() => {
+                        let tok = std::fs::read_to_string(&rest[i + 1])
+                            .unwrap_or_else(|e| {
+                                eprintln!("Failed to read auth token file '{}': {e}", rest[i + 1]);
+                                std::process::exit(2);
+                            })
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        auth_token = Some(tok);
+                        i += 2;
+                    }
                     "--submodule-mode" if i + 1 < rest.len() => {
                         opts.submodule_mode = match rest[i + 1].as_str() {
                             "empty-dir" => SubmoduleMode::EmptyDir,
@@ -197,7 +208,11 @@ fn main() {
                     std::process::exit(2);
                 });
                 let mut ccfg = ClientConfig::new(ep);
-                ccfg.auth_token = auth_token;
+                ccfg.auth_token = auth_token.or_else(|| {
+                    std::env::var("MERKLEFS_AUTH_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
                 let client = CasRpcClient::new(ccfg);
                 let root_id = Hash256::from_hex(&report.root_shard_id).unwrap();
                 let ps = client

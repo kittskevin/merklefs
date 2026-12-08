@@ -151,11 +151,14 @@ fn off_ring_async_fault_pool_isolates_cached_reads_from_slow_remote_misses() {
 
     // Inject 150 ms artificial latency on every remote GET_*!
     let mut srv_cfg = ServerConfig::new(RpcEndpoint::Tcp("127.0.0.1:0".into()));
+    srv_cfg.auth_token = Some("async-iso-tok".into());
     srv_cfg.inject_get_delay = Some(Duration::from_millis(150));
     let srv = CasRpcServer::start(srv_cfg, Arc::clone(&host_cas)).unwrap();
     let addr = srv.local_tcp_addr().unwrap().to_string();
 
-    let rpc = CasRpcClient::new(ClientConfig::new(RpcEndpoint::Tcp(addr)));
+    let mut ccfg = ClientConfig::new(RpcEndpoint::Tcp(addr));
+    ccfg.auth_token = Some("async-iso-tok".into());
+    let rpc = CasRpcClient::new(ccfg);
     let local_cas = CasStore::open(
         CasConfig::new(tmp.join("local-cas")),
         Arc::clone(&rpc) as Arc<dyn ObjectFetcher>,

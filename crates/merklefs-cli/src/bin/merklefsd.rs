@@ -595,14 +595,25 @@ fn usage(prog: &str) {
         "Usage: {prog} --cas <dir> --scratch <dir> [options]\n\
          \n\
          Options:\n\
-           --cas <dir>          Shared local NVMe CAS directory\n\
-           --scratch <dir>      Per-mount CoW scratch directory (same FS as --cas)\n\
-           --sock <path>        Control Unix socket path (default: {DEFAULT_SOCK_PATH})\n\
-           --remote <uri>       Optional remote CAS RPC endpoint (unix://, tcp://, vsock://)\n\
-           --auth-token <tok>   Optional bearer auth token for --remote\n\
-           --async-faults       Use ClassicAsync off-ring fault pool (for high-latency remotes)\n\
-           --no-fsync           Disable fdatasync/dir fsync (ephemeral benchmark mode)\n"
+           --cas <dir>               Shared local NVMe CAS directory\n\
+           --scratch <dir>           Per-mount CoW scratch directory (same FS as --cas)\n\
+           --sock <path>             Control Unix socket path (default: {DEFAULT_SOCK_PATH})\n\
+           --remote <uri>            Optional remote CAS RPC endpoint (unix://, tcp://, vsock://)\n\
+           --auth-token <tok>        Bearer auth token for --remote (or set MERKLEFS_AUTH_TOKEN)\n\
+           --auth-token-file <path>  Read bearer auth token for --remote from file\n\
+           --async-faults            Use ClassicAsync off-ring fault pool (for high-latency remotes)\n\
+           --no-fsync                Disable fdatasync/dir fsync (ephemeral benchmark mode)\n"
     );
+}
+
+fn read_token_file(path: &str) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to read auth token file '{path}': {e}");
+            std::process::exit(2);
+        })
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
 }
 
 fn main() {
@@ -638,6 +649,10 @@ fn main() {
                 auth_token = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--auth-token-file" if i + 1 < args.len() => {
+                auth_token = Some(read_token_file(&args[i + 1]));
+                i += 2;
+            }
             "--async-faults" => {
                 default_transport = FuseTransportMode::ClassicAsync;
                 i += 1;
@@ -654,6 +669,14 @@ fn main() {
                 eprintln!("Unknown argument: {other}");
                 usage(&args[0]);
                 std::process::exit(2);
+            }
+        }
+    }
+
+    if auth_token.is_none() {
+        if let Ok(env_tok) = std::env::var("MERKLEFS_AUTH_TOKEN") {
+            if !env_tok.is_empty() {
+                auth_token = Some(env_tok);
             }
         }
     }

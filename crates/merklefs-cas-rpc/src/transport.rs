@@ -119,6 +119,11 @@ impl RpcStream {
     }
 
     pub fn set_timeouts(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = if timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
         match self {
             RpcStream::Unix(s) => {
                 s.set_read_timeout(Some(timeout))?;
@@ -130,6 +135,20 @@ impl RpcStream {
             }
             #[cfg(target_os = "linux")]
             RpcStream::Vsock(fd) => set_fd_timeouts(fd.as_raw_fd(), timeout),
+        }
+    }
+
+    pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = if timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
+        match self {
+            RpcStream::Unix(s) => s.set_read_timeout(Some(timeout)),
+            RpcStream::Tcp(s) => s.set_read_timeout(Some(timeout)),
+            #[cfg(target_os = "linux")]
+            RpcStream::Vsock(fd) => set_fd_timeout(fd.as_raw_fd(), libc::SO_RCVTIMEO, timeout),
         }
     }
 
@@ -312,26 +331,34 @@ fn unix_peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn set_fd_timeouts(fd: i32, timeout: Duration) -> io::Result<()> {
-    let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+fn set_fd_timeout(fd: i32, opt: libc::c_int, timeout: Duration) -> io::Result<()> {
+    let mut tv_sec = timeout.as_secs() as libc::time_t;
+    let mut tv_usec = timeout.subsec_micros() as libc::suseconds_t;
+    if tv_sec == 0 && tv_usec == 0 {
+        // SO_RCVTIMEO/SO_SNDTIMEO of 0 disables timeouts (waits forever) on Linux.
+        tv_sec = 0;
+        tv_usec = 1;
+    }
+    let tv = libc::timeval { tv_sec, tv_usec };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            (&tv as *const libc::timeval) as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
     };
-    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                opt,
-                (&tv as *const libc::timeval) as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_fd_timeouts(fd: i32, timeout: Duration) -> io::Result<()> {
+    set_fd_timeout(fd, libc::SO_RCVTIMEO, timeout)?;
+    set_fd_timeout(fd, libc::SO_SNDTIMEO, timeout)
 }
 
 #[cfg(target_os = "linux")]

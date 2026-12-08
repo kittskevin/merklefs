@@ -414,6 +414,8 @@ pub struct CasStore {
     local_only: RwLock<HashSet<(ObjectKind, Hash256)>>,
     /// Metadata shards whose transitive closure has been verified present in this CAS.
     complete_meta: RwLock<HashSet<(ObjectKind, Hash256)>>,
+    /// Coordinates GC mark/sweep (`write`) against object publish, pinning, and root updates (`read`).
+    gc_lock: RwLock<()>,
     root_lock: Mutex<()>,
     seq: AtomicU64,
     blob_hits: AtomicU64,
@@ -462,6 +464,7 @@ impl CasStore {
             active_pins: Arc::new(Mutex::new(HashMap::new())),
             local_only: RwLock::new(HashSet::new()),
             complete_meta: RwLock::new(HashSet::new()),
+            gc_lock: RwLock::new(()),
             root_lock: Mutex::new(()),
             seq: AtomicU64::new(1),
             blob_hits: AtomicU64::new(0),
@@ -505,6 +508,7 @@ impl CasStore {
     }
 
     fn pin_object(&self, kind: ObjectKind, id: Hash256) -> GcPinGuard {
+        let _gc = self.gc_lock.read();
         let key = (kind, id);
         let mut map = self.active_pins.lock();
         *map.entry(key).or_insert(0) += 1;
@@ -521,36 +525,68 @@ impl CasStore {
         id: Hash256,
         mark_local_only: bool,
     ) -> Result<PathBuf, CasError> {
+        let _gc = self.gc_lock.read();
+        self.commit_staged_locked(tmp_path, kind, id, mark_local_only)
+    }
+
+    /// Must be called while holding `self.gc_lock.read()`.
+    fn commit_staged_locked(
+        &self,
+        tmp_path: &Path,
+        kind: ObjectKind,
+        id: Hash256,
+        mark_local_only: bool,
+    ) -> Result<PathBuf, CasError> {
         let final_path = self.object_path(kind, id);
         self.ensure_fanout_dirs(&final_path)?;
 
-        match rename_noreplace(tmp_path, &final_path) {
+        // Register local_only BEFORE publishing on disk (under gc_lock.read()) so no concurrent
+        // gc_sweep can observe the published file without also seeing it protected in local_only.
+        let inserted_local_only = if mark_local_only {
+            self.local_only.write().insert((kind, id))
+        } else {
+            false
+        };
+
+        let publish_res = match rename_noreplace(tmp_path, &final_path) {
             Ok(()) => {
                 if self.cfg.durable_fsync {
-                    fsync_dir(final_path.parent().unwrap())?;
+                    fsync_dir(final_path.parent().unwrap()).map_err(CasError::Io)
+                } else {
+                    Ok(())
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Verify existing winner before trusting it; replace if corrupt!
                 if verify_file_digest(&final_path, kind.domain(), id).unwrap_or(false) {
                     let _ = fs::remove_file(tmp_path);
+                    Ok(())
                 } else {
                     let _ = fs::remove_file(&final_path);
-                    rename_noreplace(tmp_path, &final_path)?;
-                    if self.cfg.durable_fsync {
-                        fsync_dir(final_path.parent().unwrap())?;
-                    }
+                    rename_noreplace(tmp_path, &final_path)
+                        .and_then(|()| {
+                            if self.cfg.durable_fsync {
+                                fsync_dir(final_path.parent().unwrap())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(CasError::Io)
                 }
             }
             Err(e) => {
                 let _ = fs::remove_file(tmp_path);
-                return Err(CasError::Io(e));
+                Err(CasError::Io(e))
             }
+        };
+
+        if let Err(e) = publish_res {
+            if inserted_local_only {
+                self.local_only.write().remove(&(kind, id));
+            }
+            return Err(e);
         }
 
-        if mark_local_only {
-            self.local_only.write().insert((kind, id));
-        }
         Ok(final_path)
     }
 
@@ -664,6 +700,16 @@ impl CasStore {
         bytes: &[u8],
         mark_local_only: bool,
     ) -> Result<PathBuf, CasError> {
+        let tmp_path = self.stage_verified_bytes(kind, expected_id, bytes)?;
+        self.commit_staged(&tmp_path, kind, expected_id, mark_local_only)
+    }
+
+    fn stage_verified_bytes(
+        &self,
+        kind: ObjectKind,
+        expected_id: Hash256,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CasError> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut writer = StagingWriter::create(&self.tmp_dir, seq, kind.domain())?;
         writer.write_all(bytes)?;
@@ -675,12 +721,13 @@ impl CasStore {
                 actual: actual_id,
             });
         }
-        self.commit_staged(&tmp_path, kind, expected_id, mark_local_only)
+        Ok(tmp_path)
     }
 
     /// Persist a durable named root pin (`roots/<name>.root`) for snapshots / ingested trees.
     pub fn pin_root(&self, name: &str, root_id: Hash256) -> Result<(), CasError> {
         validate_root_name(name)?;
+        let _gc = self.gc_lock.read();
         let _guard = self.root_lock.lock();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.tmp_dir.join(format!("root-{seq}.tmp"));
@@ -712,7 +759,8 @@ impl CasStore {
     ) -> Result<(), CasError> {
         validate_root_name(principal)?;
         validate_root_name(name)?;
-        if !self.is_object_complete(ObjectKind::DirShard, new_root) {
+        let _gc = self.gc_lock.read();
+        if !self.is_object_complete_locked(ObjectKind::DirShard, new_root) {
             return Err(CasError::MissingChild(new_root));
         }
 
@@ -782,6 +830,14 @@ impl CasStore {
             return Some(hit);
         }
         let _pin = self.pin_object(ObjectKind::DirShard, id);
+        self.try_get_local_dir_shard_no_pin(id)
+    }
+
+    /// Must be called while holding either an active pin for `id` or `self.gc_lock.read()`.
+    fn try_get_local_dir_shard_no_pin(&self, id: Hash256) -> Option<Arc<ValidatedShard>> {
+        if let Some(hit) = self.shard_cache.get_dir(&id) {
+            return Some(hit);
+        }
         let path = self.object_path(ObjectKind::DirShard, id);
         let raw = fs::read(&path).ok()?;
         let validated = Arc::new(ValidatedShard::parse(Arc::from(raw), Some(id)).ok()?);
@@ -802,11 +858,30 @@ impl CasStore {
             return None;
         }
         let _pin = self.pin_object(ObjectKind::ExtentShard, id);
+        self.try_get_local_extent_shard_no_pin(id, expected_file_size)
+    }
+
+    /// Must be called while holding either an active pin for `id` or `self.gc_lock.read()`.
+    fn try_get_local_extent_shard_no_pin(
+        &self,
+        id: Hash256,
+        expected_file_size: Option<u64>,
+    ) -> Option<Arc<ValidatedExtent>> {
+        if let Some(hit) = self.shard_cache.get_extent(&id) {
+            if expected_file_size.is_none_or(|e| e == hit.file_size()) {
+                return Some(hit);
+            }
+            return None;
+        }
         let path = self.object_path(ObjectKind::ExtentShard, id);
         let raw = fs::read(&path).ok()?;
-        let ext = Arc::new(ValidatedExtent::parse(Arc::from(raw), Some(id), expected_file_size).ok()?);
+        let ext = Arc::new(ValidatedExtent::parse(Arc::from(raw), Some(id), None).ok()?);
         self.shard_cache.put_extent(Arc::clone(&ext));
-        Some(ext)
+        if expected_file_size.is_none_or(|e| e == ext.file_size()) {
+            Some(ext)
+        } else {
+            None
+        }
     }
 
     /// Local-only non-fetching `CasFd` open (atomic pin-then-open, zero `stat` TOCTOU race).
@@ -864,29 +939,31 @@ impl CasStore {
         bytes: Vec<u8>,
     ) -> Result<Arc<ValidatedShard>, CasError> {
         let validated = Arc::new(ValidatedShard::parse(Arc::from(bytes), Some(expected_id))?);
+        let tmp_path =
+            self.stage_verified_bytes(ObjectKind::DirShard, expected_id, validated.as_bytes())?;
+        let _gc = self.gc_lock.read();
         for e in validated.iter() {
-            match e.kind {
+            let complete = match e.kind {
                 EntryKind::RadixChild | EntryKind::Dir => {
-                    if !self.is_object_complete(ObjectKind::DirShard, e.target_id) {
-                        return Err(CasError::MissingChild(e.target_id));
-                    }
+                    self.is_object_complete_locked(ObjectKind::DirShard, e.target_id)
                 }
                 EntryKind::File => {
                     if (e.flags & ENTRY_FLAG_INLINE) != 0 {
-                        continue;
-                    }
-                    if (e.flags & ENTRY_FLAG_CHUNKED) != 0 {
-                        if !self.is_object_complete(ObjectKind::ExtentShard, e.target_id) {
-                            return Err(CasError::MissingChild(e.target_id));
-                        }
-                    } else if !self.is_object_complete(ObjectKind::Blob, e.target_id) {
-                        return Err(CasError::MissingChild(e.target_id));
+                        true
+                    } else if (e.flags & ENTRY_FLAG_CHUNKED) != 0 {
+                        self.is_object_complete_locked(ObjectKind::ExtentShard, e.target_id)
+                    } else {
+                        self.is_object_complete_locked(ObjectKind::Blob, e.target_id)
                     }
                 }
-                EntryKind::Symlink => {}
+                EntryKind::Symlink => true,
+            };
+            if !complete {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CasError::MissingChild(e.target_id));
             }
         }
-        self.write_and_publish_bytes(ObjectKind::DirShard, expected_id, validated.as_bytes(), true)?;
+        self.commit_staged_locked(&tmp_path, ObjectKind::DirShard, expected_id, true)?;
         self.complete_meta
             .write()
             .insert((ObjectKind::DirShard, expected_id));
@@ -902,13 +979,16 @@ impl CasStore {
     ) -> Result<Arc<ValidatedExtent>, CasError> {
         let arc: Arc<[u8]> = Arc::from(bytes);
         let validated = Arc::new(ValidatedExtent::parse(Arc::clone(&arc), Some(expected_id), None)?);
+        let tmp_path = self.stage_verified_bytes(ObjectKind::ExtentShard, expected_id, &arc)?;
+        let _gc = self.gc_lock.read();
         for i in 0..validated.chunk_count() {
             let cid = validated.chunk_id(i);
-            if !cid.is_zero() && !self.is_object_complete(ObjectKind::Blob, cid) {
+            if !cid.is_zero() && !self.is_object_complete_locked(ObjectKind::Blob, cid) {
+                let _ = fs::remove_file(&tmp_path);
                 return Err(CasError::MissingChild(cid));
             }
         }
-        self.write_and_publish_bytes(ObjectKind::ExtentShard, expected_id, &arc, true)?;
+        self.commit_staged_locked(&tmp_path, ObjectKind::ExtentShard, expected_id, true)?;
         self.complete_meta
             .write()
             .insert((ObjectKind::ExtentShard, expected_id));
@@ -919,13 +999,19 @@ impl CasStore {
     /// Returns true iff `id` is present on disk AND (for metadata shards) its entire transitive
     /// closure has been iteratively verified present on this store.
     pub fn is_object_complete(&self, kind: ObjectKind, id: Hash256) -> bool {
+        let _gc = self.gc_lock.read();
+        self.is_object_complete_locked(kind, id)
+    }
+
+    /// Must be called while holding `self.gc_lock.read()`.
+    fn is_object_complete_locked(&self, kind: ObjectKind, id: Hash256) -> bool {
         match kind {
             ObjectKind::Blob => self.object_path(ObjectKind::Blob, id).is_file(),
             ObjectKind::ExtentShard => {
                 if self.complete_meta.read().contains(&(kind, id)) {
                     return true;
                 }
-                let Some(ext) = self.try_get_local_extent_shard(id, None) else {
+                let Some(ext) = self.try_get_local_extent_shard_no_pin(id, None) else {
                     return false;
                 };
                 for i in 0..ext.chunk_count() {
@@ -941,12 +1027,12 @@ impl CasStore {
                 if self.complete_meta.read().contains(&(kind, id)) {
                     return true;
                 }
-                self.verify_dir_closure_iterative(id)
+                self.verify_dir_closure_iterative_locked(id)
             }
         }
     }
 
-    fn verify_dir_closure_iterative(&self, root_id: Hash256) -> bool {
+    fn verify_dir_closure_iterative_locked(&self, root_id: Hash256) -> bool {
         let max_depth = MAX_NAMESPACE_DEPTH + MAX_ROUTING_DEPTH;
         let mut stack: Vec<(Hash256, usize)> = vec![(root_id, 0)];
         let mut verified_dirs: Vec<Hash256> = Vec::new();
@@ -966,7 +1052,7 @@ impl CasStore {
             {
                 continue;
             }
-            let Some(shard) = self.try_get_local_dir_shard(sid) else {
+            let Some(shard) = self.try_get_local_dir_shard_no_pin(sid) else {
                 return false;
             };
             for e in shard.iter() {
@@ -979,7 +1065,9 @@ impl CasStore {
                             continue;
                         }
                         if (e.flags & ENTRY_FLAG_CHUNKED) != 0 {
-                            if !self.is_object_complete(ObjectKind::ExtentShard, e.target_id) {
+                            if !self
+                                .is_object_complete_locked(ObjectKind::ExtentShard, e.target_id)
+                            {
                                 return false;
                             }
                         } else if !self.object_path(ObjectKind::Blob, e.target_id).is_file() {
@@ -1031,44 +1119,42 @@ impl CasStore {
         id: Hash256,
         expected_file_size: Option<u64>,
     ) -> Result<Arc<ValidatedExtent>, CasError> {
-        if let Some(hit) = self.shard_cache.get_extent(&id) {
+        let validate_expected_size = |ext: Arc<ValidatedExtent>| -> Result<Arc<ValidatedExtent>, CasError> {
             if let Some(exp) = expected_file_size {
-                if hit.file_size() != exp {
+                if ext.file_size() != exp {
                     return Err(CasError::Format(FormatError::FileSizeMismatch {
                         expected: exp,
-                        actual: hit.file_size(),
+                        actual: ext.file_size(),
                     }));
                 }
             }
-            return Ok(hit);
+            Ok(ext)
+        };
+
+        if let Some(hit) = self.shard_cache.get_extent(&id) {
+            return validate_expected_size(hit);
         }
 
         let _pin = self.pin_object(ObjectKind::ExtentShard, id);
         let path = self.object_path(ObjectKind::ExtentShard, id);
         if let Ok(raw) = fs::read(&path) {
-            let ext = Arc::new(ValidatedExtent::parse(
-                Arc::from(raw),
-                Some(id),
-                expected_file_size,
-            )?);
+            let ext = Arc::new(ValidatedExtent::parse(Arc::from(raw), Some(id), None)?);
             self.shard_cache.put_extent(Arc::clone(&ext));
-            return Ok(ext);
+            return validate_expected_size(ext);
         }
 
+        // Validate only intrinsic format and digest inside single-flight so every caller
+        // (leader and coalesced waiters) verifies its own `expected_file_size` below.
         let ext = self.extent_flights.run(id, self.cfg.fault_timeout, || {
             self.shard_faults.fetch_add(1, Ordering::Relaxed);
             let raw = self.fetcher.fetch_metadata(MetaKind::ExtentShard, id)?;
             let arc: Arc<[u8]> = Arc::from(raw);
-            let parsed = Arc::new(ValidatedExtent::parse(
-                Arc::clone(&arc),
-                Some(id),
-                expected_file_size,
-            )?);
+            let parsed = Arc::new(ValidatedExtent::parse(Arc::clone(&arc), Some(id), None)?);
             self.write_and_publish_bytes(ObjectKind::ExtentShard, id, &arc, false)?;
             self.shard_cache.put_extent(Arc::clone(&parsed));
             Ok(parsed)
         })?;
-        Ok(ext)
+        validate_expected_size(ext)
     }
 
     /// Ensure a blob/chunk exists in the shared local NVMe CAS and return a GC-pinned `CasFd`.
@@ -1118,8 +1204,9 @@ impl CasStore {
     /// Never evicts:
     /// - Objects reachable from `extra_roots` or `roots/*.root`
     /// - Objects currently pinned by an open `CasFd`
-    /// - Local-only objects (`put_*_local`, ingested trees, un-replicated snapshots)
+    /// - Local-only objects (`put_*_local`, ingested trees, un-replicated snapshots) and their children
     pub fn gc_sweep(&self, extra_roots: &[Hash256]) -> Result<GcReport, CasError> {
+        let _gc_guard = self.gc_lock.write();
         let mut reachable: HashSet<(ObjectKind, Hash256)> = HashSet::new();
 
         // Collect all pinned roots (dynamic mount/frozen roots + durable roots/*.root + roots/<principal>/*.root).
@@ -1130,16 +1217,23 @@ impl CasStore {
             self.mark_dir_tree(r, &mut reachable)?;
         }
 
-        // Include active CasFd pins and all non-evictable local-only objects.
+        // Mark all non-evictable local-only objects AND their transitive children
+        // (before inserting raw active_pins so DirShard/ExtentShard child traversal is never skipped).
+        let locals: Vec<(ObjectKind, Hash256)> = self.local_only.read().iter().copied().collect();
+        for (kind, id) in locals {
+            match kind {
+                ObjectKind::DirShard => self.mark_dir_tree(id, &mut reachable)?,
+                ObjectKind::ExtentShard => self.mark_extent_shard(id, &mut reachable),
+                ObjectKind::Blob => {
+                    reachable.insert((ObjectKind::Blob, id));
+                }
+            }
+        }
+
+        // Include active CasFd / metadata / RPC upload pin leases.
         {
             let pins = self.active_pins.lock();
             for &k in pins.keys() {
-                reachable.insert(k);
-            }
-        }
-        {
-            let locals = self.local_only.read();
-            for &k in locals.iter() {
                 reachable.insert(k);
             }
         }
@@ -1207,6 +1301,7 @@ impl CasStore {
         writer.write_all(bytes)?;
         let (tmp_path, index_id, _len) = writer.finish(self.cfg.durable_fsync)?;
 
+        let _gc = self.gc_lock.read();
         let blob_path = self.index_blob_path(index_id);
         self.ensure_fanout_dirs(&blob_path)?;
         match rename_noreplace(&tmp_path, &blob_path) {
@@ -1359,6 +1454,27 @@ impl CasStore {
         Ok(())
     }
 
+    fn mark_extent_shard(
+        &self,
+        ext_id: Hash256,
+        reachable: &mut HashSet<(ObjectKind, Hash256)>,
+    ) {
+        if !reachable.insert((ObjectKind::ExtentShard, ext_id)) {
+            return;
+        }
+        let ep = self.object_path(ObjectKind::ExtentShard, ext_id);
+        if let Ok(eraw) = fs::read(&ep) {
+            if let Ok(ext) = ValidatedExtent::parse(Arc::from(eraw), Some(ext_id), None) {
+                for i in 0..ext.chunk_count() {
+                    let cid = ext.chunk_id(i);
+                    if !cid.is_zero() {
+                        reachable.insert((ObjectKind::Blob, cid));
+                    }
+                }
+            }
+        }
+    }
+
     /// Iterative depth-bounded GC mark traversal (immune to stack overflow on deep guest trees).
     fn mark_dir_tree(
         &self,
@@ -1389,23 +1505,7 @@ impl CasStore {
                             continue;
                         }
                         if (e.flags & ENTRY_FLAG_CHUNKED) != 0 {
-                            if reachable.insert((ObjectKind::ExtentShard, e.target_id)) {
-                                let ep = self.object_path(ObjectKind::ExtentShard, e.target_id);
-                                if let Ok(eraw) = fs::read(&ep) {
-                                    if let Ok(ext) = ValidatedExtent::parse(
-                                        Arc::from(eraw),
-                                        Some(e.target_id),
-                                        None,
-                                    ) {
-                                        for i in 0..ext.chunk_count() {
-                                            let cid = ext.chunk_id(i);
-                                            if !cid.is_zero() {
-                                                reachable.insert((ObjectKind::Blob, cid));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            self.mark_extent_shard(e.target_id, reachable);
                         } else {
                             reachable.insert((ObjectKind::Blob, e.target_id));
                         }

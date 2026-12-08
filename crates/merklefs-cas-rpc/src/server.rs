@@ -7,15 +7,16 @@
 //! - Server-side closure enforcement on `OP_PUT_META` (`MissingChild` on incomplete subtree).
 //! - Active per-connection GC pin leases (`GcPinGuard`) + global staging byte cap.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use merklefs_cas::{CasError, CasStore, GcPinGuard, MetaKind, ObjectKind};
-use merklefs_format::Hash256;
+use merklefs_cas::{validate_root_name, CasError, CasStore, GcPinGuard, MetaKind, ObjectKind};
+use merklefs_format::{Domain, DomainHasher, Hash256};
 
 use crate::proto::*;
 use crate::transport::{PeerIdentity, RpcEndpoint, RpcListener, RpcStream};
@@ -24,12 +25,19 @@ use crate::transport::{PeerIdentity, RpcEndpoint, RpcListener, RpcStream};
 pub struct ServerConfig {
     pub endpoint: RpcEndpoint,
     pub read_only: bool,
+    /// Legacy single bearer token (maps to a deterministic token-derived principal on TCP).
     pub auth_token: Option<String>,
+    /// Per-token principal mapping (`token -> principal_name`) for tenant-isolated root pins.
+    pub token_principals: HashMap<String, String>,
+    /// Explicit opt-in to allow unauthenticated loopback TCP connections (default: `false`).
+    pub allow_unauthenticated_tcp_loopback: bool,
     /// Allowed guest CIDs when binding `AF_VSOCK` (empty = deny all vsock peers!).
     pub allowed_vsock_cids: Vec<u32>,
     pub max_conns: usize,
     pub max_global_staging_bytes: u64,
     pub io_timeout: Duration,
+    /// Total monotonic deadline for completing the pre-auth `OP_HELLO` handshake.
+    pub preauth_timeout: Duration,
     /// Optional artificial latency injected on `GET_*` for async fault-isolation testing.
     pub inject_get_delay: Option<Duration>,
 }
@@ -40,12 +48,19 @@ impl ServerConfig {
             endpoint,
             read_only: false,
             auth_token: None,
+            token_principals: HashMap::new(),
+            allow_unauthenticated_tcp_loopback: false,
             allowed_vsock_cids: Vec::new(),
             max_conns: 256,
             max_global_staging_bytes: 256 * 1024 * 1024,
             io_timeout: Duration::from_secs(30),
+            preauth_timeout: Duration::from_secs(5),
             inject_get_delay: None,
         }
+    }
+
+    pub fn has_auth_tokens(&self) -> bool {
+        self.auth_token.is_some() || !self.token_principals.is_empty()
     }
 }
 
@@ -70,10 +85,77 @@ impl Drop for CasRpcServerHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrAction {
+    /// No pending connection (`WouldBlock`/`EAGAIN`) — short poll sleep.
+    PollSleep,
+    /// Immediate retry (`EINTR`, `ECONNRESET`, `ECONNABORTED`).
+    Continue,
+    /// Resource exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) or unexpected transient error — backoff and keep listening.
+    Backoff,
+    /// Listener fd itself is closed/invalid (`EBADF`, `ENOTSOCK`) — terminate accept loop.
+    Fatal,
+}
+
+fn classify_accept_error(err: &io::Error) -> AcceptErrAction {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return AcceptErrAction::PollSleep;
+    }
+    match err.raw_os_error() {
+        Some(libc::EBADF) | Some(libc::ENOTSOCK) => AcceptErrAction::Fatal,
+        Some(libc::EINTR) | Some(libc::ECONNRESET) | Some(libc::ECONNABORTED) => {
+            AcceptErrAction::Continue
+        }
+        Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM) => {
+            AcceptErrAction::Backoff
+        }
+        _ => match err.kind() {
+            io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted => AcceptErrAction::Continue,
+            _ => AcceptErrAction::Backoff,
+        },
+    }
+}
+
+fn validate_server_config(cfg: &ServerConfig) -> io::Result<()> {
+    if cfg.auth_token.as_deref() == Some("") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "auth_token must not be empty",
+        ));
+    }
+    for (tok, principal) in &cfg.token_principals {
+        if tok.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "token_principals keys must not be empty",
+            ));
+        }
+        validate_root_name(principal).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid principal name '{principal}': {e}"),
+            )
+        })?;
+    }
+    if matches!(cfg.endpoint, RpcEndpoint::Tcp(_))
+        && !cfg.has_auth_tokens()
+        && !cfg.allow_unauthenticated_tcp_loopback
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP listener requires auth_token or token_principals (or explicit allow_unauthenticated_tcp_loopback)",
+        ));
+    }
+    Ok(())
+}
+
 pub struct CasRpcServer;
 
 impl CasRpcServer {
     pub fn start(cfg: ServerConfig, cas: Arc<CasStore>) -> io::Result<CasRpcServerHandle> {
+        validate_server_config(&cfg)?;
         let listener = RpcListener::bind(&cfg.endpoint)?;
         let local_tcp_addr = listener.local_tcp_addr();
         let stop = Arc::new(AtomicBool::new(false));
@@ -98,19 +180,33 @@ impl CasRpcServer {
                             let stop_c = Arc::clone(&stop_bg);
                             let conns_c = Arc::clone(&active_conns);
                             let stage_c = Arc::clone(&staging_bytes);
-                            let _ = thread::Builder::new()
+                            if let Err(e) = thread::Builder::new()
                                 .name("merklefs-casd-conn".into())
                                 .spawn(move || {
                                     let _ = handle_conn(
                                         stream, peer, cas_c, cfg_c, stop_c, stage_c,
                                     );
                                     conns_c.fetch_sub(1, Ordering::AcqRel);
-                                });
+                                })
+                            {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                eprintln!("merklefs-casd: failed to spawn connection worker: {e}");
+                            }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptErrAction::PollSleep => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            AcceptErrAction::Continue => continue,
+                            AcceptErrAction::Backoff => {
+                                eprintln!("merklefs-casd: transient accept error ({e}), backing off");
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            AcceptErrAction::Fatal => {
+                                eprintln!("merklefs-casd: fatal listener error ({e}), stopping accept loop");
+                                break;
+                            }
+                        },
                     }
                 }
             })?;
@@ -135,6 +231,30 @@ fn send_err(
     Ok(())
 }
 
+fn derive_token_principal(token: &[u8]) -> String {
+    let mut hasher = DomainHasher::new(Domain::Blob);
+    hasher.update(b"merklefs-cas-rpc-principal-v1:");
+    hasher.update(token);
+    let hex = hasher.finalize().to_hex();
+    format!("tok-{}", &hex[..16])
+}
+
+/// Constant-time lookup across all configured tokens without short-circuiting early.
+fn match_configured_token(presented: &[u8], cfg: &ServerConfig) -> Option<String> {
+    let mut matched: Option<String> = None;
+    for (tok, principal) in &cfg.token_principals {
+        if constant_time_eq(presented, tok.as_bytes()) {
+            matched = Some(principal.clone());
+        }
+    }
+    if let Some(ref single) = cfg.auth_token {
+        if constant_time_eq(presented, single.as_bytes()) && matched.is_none() {
+            matched = Some(derive_token_principal(single.as_bytes()));
+        }
+    }
+    matched
+}
+
 fn authorize_peer(
     peer: &PeerIdentity,
     token: &[u8],
@@ -146,9 +266,12 @@ fn authorize_peer(
             if *uid != 0 && *uid != my_uid {
                 return Err("unauthorized unix peer uid");
             }
-            if let Some(ref expected) = cfg.auth_token {
-                if !constant_time_eq(token, expected.as_bytes()) {
+            if cfg.has_auth_tokens() {
+                let Some(tok_principal) = match_configured_token(token, cfg) else {
                     return Err("invalid auth token");
+                };
+                if !cfg.token_principals.is_empty() {
+                    return Ok(tok_principal);
                 }
             }
             Ok(peer.principal_name())
@@ -157,27 +280,84 @@ fn authorize_peer(
             if !cfg.allowed_vsock_cids.contains(cid) {
                 return Err("vsock cid not in allowlist");
             }
-            if let Some(ref expected) = cfg.auth_token {
-                if !constant_time_eq(token, expected.as_bytes()) {
+            if cfg.has_auth_tokens() {
+                let Some(tok_principal) = match_configured_token(token, cfg) else {
                     return Err("invalid auth token");
+                };
+                if !cfg.token_principals.is_empty() {
+                    return Ok(tok_principal);
                 }
             }
             Ok(peer.principal_name())
         }
         PeerIdentity::TcpAddr(_) => {
-            // Default-deny non-loopback TCP unless an explicit auth token is configured and matched!
-            if let Some(ref expected) = cfg.auth_token {
-                if !constant_time_eq(token, expected.as_bytes()) {
-                    return Err("invalid auth token");
-                }
-                Ok(peer.principal_name())
-            } else if peer.is_loopback_tcp() {
+            if cfg.has_auth_tokens() {
+                match_configured_token(token, cfg).ok_or("invalid auth token")
+            } else if cfg.allow_unauthenticated_tcp_loopback && peer.is_loopback_tcp() {
                 Ok("tcp-local".to_string())
             } else {
-                Err("remote TCP denied without auth_token")
+                Err("TCP authentication required")
             }
         }
     }
+}
+
+fn read_exact_until(
+    stream: &mut RpcStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pre-auth handshake deadline exceeded",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        stream.set_read_timeout(remaining.max(Duration::from_millis(1)))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF before pre-auth handshake completed",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "pre-auth handshake deadline exceeded",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_frame_before_deadline(
+    stream: &mut RpcStream,
+    max_payload: usize,
+    deadline: Instant,
+) -> Result<(FrameHeader, Vec<u8>), RpcError> {
+    let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    read_exact_until(stream, &mut hdr_buf, deadline)?;
+    let hdr = FrameHeader::decode(&hdr_buf, max_payload)?;
+    let mut payload = vec![0u8; hdr.payload_len as usize];
+    if !payload.is_empty() {
+        read_exact_until(stream, &mut payload, deadline)?;
+    }
+    Ok((hdr, payload))
 }
 
 fn handle_conn(
@@ -188,9 +368,12 @@ fn handle_conn(
     stop: Arc<AtomicBool>,
     global_staging: Arc<AtomicU64>,
 ) -> Result<(), RpcError> {
-    // 1. Mandatory OP_HELLO handshake with 5s deadline & 4 KiB cap.
-    stream.set_timeouts(Duration::from_secs(5))?;
-    let (hello_hdr, hello_payload) = read_frame(&mut stream, MAX_PREAUTH_FRAME)?;
+    // 1. Mandatory OP_HELLO handshake bounded by a total monotonic deadline & 4 KiB cap.
+    let preauth_timeout = cfg.preauth_timeout.max(Duration::from_millis(1));
+    let preauth_deadline = Instant::now() + preauth_timeout;
+    stream.set_timeouts(preauth_timeout)?;
+    let (hello_hdr, hello_payload) =
+        read_frame_before_deadline(&mut stream, MAX_PREAUTH_FRAME, preauth_deadline)?;
     if hello_hdr.op != OP_HELLO || hello_payload.len() < 2 {
         let _ = send_err(
             &mut stream,
@@ -613,3 +796,55 @@ fn handle_conn(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn accept_error_classification_keeps_loop_alive_on_transient_errors() {
+        for raw in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert_eq!(classify_accept_error(&err), AcceptErrAction::Backoff);
+        }
+        for raw in [libc::EINTR, libc::ECONNRESET, libc::ECONNABORTED] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert_eq!(classify_accept_error(&err), AcceptErrAction::Continue);
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptErrAction::PollSleep
+        );
+        for raw in [libc::EBADF, libc::ENOTSOCK] {
+            let err = io::Error::from_raw_os_error(raw);
+            assert_eq!(classify_accept_error(&err), AcceptErrAction::Fatal);
+        }
+    }
+
+    #[test]
+    fn authorize_peer_tcp_requires_auth_and_isolates_token_principals() {
+        let loopback = PeerIdentity::TcpAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345));
+        let remote = PeerIdentity::TcpAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 12345));
+
+        // Default config denies even loopback TCP without auth.
+        let default_cfg = ServerConfig::new(RpcEndpoint::Tcp("127.0.0.1:0".into()));
+        assert!(authorize_peer(&loopback, b"", &default_cfg).is_err());
+        assert!(authorize_peer(&remote, b"", &default_cfg).is_err());
+
+        // Explicit opt-in allows loopback only, still denying remote TCP.
+        let mut opt_in_cfg = default_cfg.clone();
+        opt_in_cfg.allow_unauthenticated_tcp_loopback = true;
+        assert_eq!(authorize_peer(&loopback, b"", &opt_in_cfg).unwrap(), "tcp-local");
+        assert!(authorize_peer(&remote, b"", &opt_in_cfg).is_err());
+
+        // Multi-token config maps each token to its configured principal on both loopback and remote TCP.
+        let mut multi_cfg = default_cfg;
+        multi_cfg.token_principals.insert("tok-a".into(), "tenant-a".into());
+        multi_cfg.token_principals.insert("tok-b".into(), "tenant-b".into());
+        assert_eq!(authorize_peer(&remote, b"tok-a", &multi_cfg).unwrap(), "tenant-a");
+        assert_eq!(authorize_peer(&remote, b"tok-b", &multi_cfg).unwrap(), "tenant-b");
+        assert!(authorize_peer(&loopback, b"", &multi_cfg).is_err());
+    }
+}
+
