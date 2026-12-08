@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use merklefs_cli::rpc::{
 };
 use merklefs_delta::validate_mount_id;
 use merklefs_format::Hash256;
-use merklefs_fs::{ingest_dir, MountConfig, MountInstance};
+use merklefs_fs::{ingest_dir_fd, MountConfig, MountInstance};
 use merklefs_fuse::{mount_merklefs, FuseMountHandle, FuseMountOptions, FuseTransportMode};
 use merklefs_index::{
     build_trigram_index, SearchEngine, SearchOptions, TrigramIndexCache,
@@ -136,8 +136,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
     let resp = match req {
         RpcRequest::IngestDir { build_index } => {
             if let Some(dir_fd) = fds.first() {
-                let proc_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
-                match ingest_dir(&state.cas, &proc_path) {
+                match ingest_dir_fd(&state.cas, dir_fd.as_fd()) {
                     Ok(rep) => {
                         let index_stats = if build_index {
                             match build_trigram_index(

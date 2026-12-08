@@ -1,8 +1,11 @@
 //! Zero-checkout, SHA-1-verified direct Git object-store -> `merklefs` `DirShard` converter.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -21,7 +24,7 @@ use sha1_checked::Digest as _;
 use crate::cache::{BlobCacheEntry, GitMapCache, RepoScope, TreeCacheEntry};
 use crate::error::GitIngestError;
 
-pub const CONVERTER_VERSION: u32 = 1;
+pub const CONVERTER_VERSION: u32 = 2;
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DIR_ENTRIES: usize = 500_000;
@@ -139,8 +142,8 @@ pub fn ingest_git_rev(
     opts: &GitIngestOptions,
 ) -> Result<GitIngestReport, GitIngestError> {
     let t0 = Instant::now();
-    let (git_dir, scope) = resolve_and_validate_git_dir(repo_path)?;
-    validate_git_config(&git_dir)?;
+    let (git_dir, git_dir_fd, scope) = resolve_and_validate_git_dir(repo_path)?;
+    validate_git_config(git_dir_fd.as_fd())?;
 
     let objects_dir = git_dir.join("objects");
     let alloc_cap = opts
@@ -168,7 +171,7 @@ pub fn ingest_git_rev(
     });
 
     let (commit_oid, root_tree_oid, commit_time_secs) =
-        resolve_rev_to_tree(&git_dir, &handle, rev, opts.max_tree_bytes)?;
+        resolve_rev_to_tree(git_dir_fd.as_fd(), &handle, rev, opts.max_tree_bytes)?;
 
     let mtime_ns: i64 = match opts.mtime_policy {
         MtimePolicy::Fixed(ns) => ns.max(0),
@@ -291,6 +294,33 @@ impl<'a> ConvertCtx<'a> {
         Ok(id)
     }
 
+    fn validate_cached_tree(
+        &mut self,
+        entry: TreeCacheEntry,
+        depth: usize,
+    ) -> Result<(), GitIngestError> {
+        if depth.saturating_add(entry.max_subtree_depth as usize) > MAX_NAMESPACE_DEPTH {
+            return Err(GitIngestError::DepthExceeded(MAX_NAMESPACE_DEPTH));
+        }
+        if entry.max_tree_bytes > self.opts.max_tree_bytes {
+            return Err(GitIngestError::LimitExceeded(
+                "cached git tree exceeds max_tree_bytes",
+            ));
+        }
+        if entry.max_dir_entries > self.opts.max_dir_entries as u64 {
+            return Err(GitIngestError::LimitExceeded(
+                "cached git tree exceeds max_dir_entries",
+            ));
+        }
+        if entry.max_blob_bytes > self.opts.max_blob_bytes {
+            return Err(GitIngestError::LimitExceeded(
+                "cached git tree exceeds max_blob_bytes",
+            ));
+        }
+        self.add_expanded_files(entry.expanded_files)?;
+        Ok(())
+    }
+
     fn convert_tree(
         &mut self,
         tree_oid: ObjectId,
@@ -306,7 +336,7 @@ impl<'a> ConvertCtx<'a> {
         // 1. In-memory memoization hit (same ingest run — already verified & leased!).
         if let Some(&entry) = self.mem_trees.get(&tree_oid) {
             self.visiting.remove(&tree_oid);
-            self.add_expanded_files(entry.expanded_files)?;
+            self.validate_cached_tree(entry, depth)?;
             self.dirs_reused += 1;
             return Ok(entry);
         }
@@ -328,7 +358,7 @@ impl<'a> ConvertCtx<'a> {
                 .is_object_complete(ObjectKind::DirShard, cached.shard_id)
             {
                 self.visiting.remove(&tree_oid);
-                self.add_expanded_files(cached.expanded_files)?;
+                self.validate_cached_tree(cached, depth)?;
                 self.leases.push(lease);
                 self.mem_trees.insert(tree_oid, cached);
                 self.dirs_reused += 1;
@@ -363,6 +393,10 @@ impl<'a> ConvertCtx<'a> {
         let mut entries: Vec<DirEntryInput> = Vec::with_capacity(tree_ref.entries.len());
         let mut expanded_files = 0u64;
         let mut expanded_bytes = 0u64;
+        let mut max_tree_bytes = raw.len() as u64;
+        let mut max_dir_entries = tree_ref.entries.len() as u64;
+        let mut max_blob_bytes = 0u64;
+        let mut max_subtree_depth = 0u64;
 
         for ent in tree_ref.entries {
             let name: &[u8] = ent.filename.as_ref();
@@ -384,6 +418,11 @@ impl<'a> ConvertCtx<'a> {
                         .checked_add(sub.expanded_files)
                         .ok_or(GitIngestError::LimitExceeded("expanded_files overflow"))?;
                     expanded_bytes = expanded_bytes.saturating_add(sub.expanded_bytes);
+                    max_tree_bytes = max_tree_bytes.max(sub.max_tree_bytes);
+                    max_dir_entries = max_dir_entries.max(sub.max_dir_entries);
+                    max_blob_bytes = max_blob_bytes.max(sub.max_blob_bytes);
+                    max_subtree_depth =
+                        max_subtree_depth.max(sub.max_subtree_depth.saturating_add(1));
                     entries.push(DirEntryInput::dir(
                         name.to_vec(),
                         0o755,
@@ -398,6 +437,7 @@ impl<'a> ConvertCtx<'a> {
 
                     let (entry, sz) = self.convert_regular_file(name, child_oid, posix_mode)?;
                     expanded_bytes = expanded_bytes.saturating_add(sz);
+                    max_blob_bytes = max_blob_bytes.max(sz);
                     entries.push(entry);
                 }
                 0o120000 => {
@@ -452,6 +492,10 @@ impl<'a> ConvertCtx<'a> {
             shard_id,
             expanded_files,
             expanded_bytes,
+            max_tree_bytes,
+            max_dir_entries,
+            max_blob_bytes,
+            max_subtree_depth,
         };
         self.cache.put_tree(cache_key, result);
         self.mem_trees.insert(tree_oid, result);
@@ -650,128 +694,391 @@ fn read_verified_object_known_header(
     Ok(obj.data.to_vec())
 }
 
-/// Strictly resolve `repo_path` to a real git dir (rejecting symlinks, `gitdir:` files,
-/// `commondir`, and non-empty `objects/info/alternates`) and return `(git_dir, RepoScope)`.
-fn resolve_and_validate_git_dir(repo_path: &Path) -> Result<(PathBuf, RepoScope), GitIngestError> {
-    let root_meta = fs::symlink_metadata(repo_path)
-        .map_err(|_| GitIngestError::UnsafeGitDir("repo_path does not exist"))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+fn fstat_fd(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn openat_fd(dir_fd: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+enum OpenAtFileError {
+    Unsafe(&'static str),
+    Oversized,
+    Io(io::Error),
+}
+
+/// Strictly open and read a regular file relative to `base_fd` using `openat(..., O_NOFOLLOW | O_CLOEXEC)`
+/// at every path component and verifying `fstat` returns `S_IFDIR` for intermediates and `S_IFREG`
+/// for the leaf file. Returns `Ok(None)` when any component does not exist (`ENOENT`).
+fn read_regular_file_at(
+    base_fd: BorrowedFd<'_>,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Result<Option<String>, OpenAtFileError> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.is_empty() {
+        return Err(OpenAtFileError::Unsafe("empty relative git metadata path"));
+    }
+    for &p in &parts {
+        if p.is_empty() || p == "." || p == ".." || p.contains('\0') {
+            return Err(OpenAtFileError::Unsafe("invalid relative git metadata path"));
+        }
+    }
+
+    let mut held_dir: Option<OwnedFd> = None;
+    for &dir_comp in &parts[..parts.len() - 1] {
+        let cur = held_dir.as_ref().map(|f| f.as_fd()).unwrap_or(base_fd);
+        let c_comp = CString::new(dir_comp)
+            .map_err(|_| OpenAtFileError::Unsafe("NUL byte in git metadata path"))?;
+        let next_fd = match openat_fd(
+            cur,
+            &c_comp,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(OpenAtFileError::Unsafe(
+                    "symlink or non-directory component inside git_dir is rejected",
+                ));
+            }
+            Err(e) => return Err(OpenAtFileError::Io(e)),
+        };
+        let st = fstat_fd(next_fd.as_fd()).map_err(OpenAtFileError::Io)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(OpenAtFileError::Unsafe(
+                "non-directory component inside git_dir is rejected",
+            ));
+        }
+        held_dir = Some(next_fd);
+    }
+
+    let parent = held_dir.as_ref().map(|f| f.as_fd()).unwrap_or(base_fd);
+    let leaf = CString::new(*parts.last().unwrap())
+        .map_err(|_| OpenAtFileError::Unsafe("NUL byte in git metadata path"))?;
+    let file_fd = match openat_fd(
+        parent,
+        &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(OpenAtFileError::Unsafe(
+                "symlink in git metadata is rejected",
+            ));
+        }
+        Err(e) => return Err(OpenAtFileError::Io(e)),
+    };
+
+    let st = fstat_fd(file_fd.as_fd()).map_err(OpenAtFileError::Io)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(OpenAtFileError::Unsafe(
+            "non-regular file in git metadata is rejected",
+        ));
+    }
+    let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if size > max_bytes {
+        return Err(OpenAtFileError::Oversized);
+    }
+
+    let mut file = File::from(file_fd);
+    let mut buf = Vec::with_capacity(size.min(64 * 1024) as usize);
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(OpenAtFileError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(OpenAtFileError::Oversized);
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| OpenAtFileError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+    Ok(Some(text))
+}
+
+/// Strictly resolve `repo_path` to an owned `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// git_dir fd (rejecting symlinks, `gitdir:` files, `commondir`, and non-empty
+/// `objects/info/alternates`) and return `(git_dir, git_dir_fd, RepoScope)`.
+fn resolve_and_validate_git_dir(
+    repo_path: &Path,
+) -> Result<(PathBuf, OwnedFd, RepoScope), GitIngestError> {
+    let c_repo = CString::new(repo_path.as_os_str().as_bytes())
+        .map_err(|_| GitIngestError::UnsafeGitDir("repo_path contains NUL"))?;
+    let raw_repo = unsafe {
+        libc::open(
+            c_repo.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_repo < 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Err(GitIngestError::UnsafeGitDir("repo_path does not exist")),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(GitIngestError::UnsafeGitDir(
+                "repo_path must be a real directory (not a symlink)",
+            )),
+            _ => Err(GitIngestError::Io(err)),
+        };
+    }
+    let repo_fd = unsafe { OwnedFd::from_raw_fd(raw_repo) };
+    let root_st = fstat_fd(repo_fd.as_fd())?;
+    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
         return Err(GitIngestError::UnsafeGitDir(
             "repo_path must be a real directory (not a symlink)",
         ));
     }
 
-    let dot_git = repo_path.join(".git");
-    let git_dir = if let Ok(dg_meta) = fs::symlink_metadata(&dot_git) {
-        if dg_meta.file_type().is_symlink() || !dg_meta.is_dir() {
+    let c_dot_git = CStr::from_bytes_with_nul(b".git\0").unwrap();
+    let (git_dir, git_dir_fd) = match openat_fd(
+        repo_fd.as_fd(),
+        c_dot_git,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(gd_fd) => (repo_path.join(".git"), gd_fd),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            let c_head = CStr::from_bytes_with_nul(b"HEAD\0").unwrap();
+            let c_objects = CStr::from_bytes_with_nul(b"objects\0").unwrap();
+            if fstatat_nofollow(repo_fd.as_fd(), c_head).is_ok()
+                && fstatat_nofollow(repo_fd.as_fd(), c_objects).is_ok()
+            {
+                (repo_path.to_path_buf(), repo_fd)
+            } else {
+                return Err(GitIngestError::UnsafeGitDir(
+                    "path is neither a bare git repo nor a repository containing a .git directory",
+                ));
+            }
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
             return Err(GitIngestError::UnsafeGitDir(
                 ".git file indirection (gitdir:) or symlink is rejected",
             ));
         }
-        dot_git
-    } else if repo_path.join("HEAD").exists() && repo_path.join("objects").exists() {
-        repo_path.to_path_buf()
-    } else {
-        return Err(GitIngestError::UnsafeGitDir(
-            "path is neither a bare git repo nor a repository containing a .git directory",
-        ));
+        Err(e) => return Err(GitIngestError::Io(e)),
     };
 
-    let gd_meta = fs::symlink_metadata(&git_dir)?;
-    if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
-        return Err(GitIngestError::UnsafeGitDir("git_dir must be a real directory"));
+    let gd_st = fstat_fd(git_dir_fd.as_fd())?;
+    if (gd_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(GitIngestError::UnsafeGitDir(
+            "git_dir must be a real directory",
+        ));
     }
 
     // Reject commondir (worktree escape) and non-empty alternates (host ODB escape).
-    if fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
-        return Err(GitIngestError::UnsafeGitDir("commondir indirection is rejected"));
-    }
-    let alt_path = git_dir.join("objects").join("info").join("alternates");
-    if let Ok(alt_meta) = fs::symlink_metadata(&alt_path) {
-        if alt_meta.file_type().is_symlink() {
-            return Err(GitIngestError::UnsafeGitDir("alternates symlink is rejected"));
-        }
-        let content = fs::read_to_string(&alt_path).unwrap_or_default();
-        if content
-            .lines()
-            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        {
+    let c_commondir = CStr::from_bytes_with_nul(b"commondir\0").unwrap();
+    match fstatat_nofollow(git_dir_fd.as_fd(), c_commondir) {
+        Ok(_) => {
             return Err(GitIngestError::UnsafeGitDir(
-                "non-empty objects/info/alternates is rejected",
+                "commondir indirection is rejected",
             ));
         }
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+        Err(e) => return Err(GitIngestError::Io(e)),
     }
 
-    // Ensure NO symlinks exist inside key git_dir subtrees (HEAD, config, packed-refs, objects, refs).
-    for top in ["HEAD", "config", "packed-refs"] {
-        let p = git_dir.join(top);
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.file_type().is_symlink() {
+    match read_regular_file_at(git_dir_fd.as_fd(), "objects/info/alternates", 1024 * 1024) {
+        Ok(Some(content)) => {
+            if content
+                .lines()
+                .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            {
                 return Err(GitIngestError::UnsafeGitDir(
-                    "symlink in git metadata is rejected",
+                    "non-empty objects/info/alternates is rejected",
                 ));
             }
         }
+        Ok(None) => {}
+        Err(OpenAtFileError::Unsafe(_)) => {
+            return Err(GitIngestError::UnsafeGitDir(
+                "alternates symlink is rejected",
+            ));
+        }
+        Err(OpenAtFileError::Oversized) => {
+            return Err(GitIngestError::UnsafeGitDir(
+                "oversized objects/info/alternates is rejected",
+            ));
+        }
+        Err(OpenAtFileError::Io(e)) => return Err(GitIngestError::Io(e)),
     }
-    for sub in ["objects", "refs"] {
-        let p = git_dir.join(sub);
-        if fs::symlink_metadata(&p).is_ok() {
-            reject_symlinks_recursive(&p, 0)?;
+
+    // Ensure NO symlinks exist at key git_dir metadata entries (HEAD, config, packed-refs).
+    for top in [
+        CStr::from_bytes_with_nul(b"HEAD\0").unwrap(),
+        CStr::from_bytes_with_nul(b"config\0").unwrap(),
+        CStr::from_bytes_with_nul(b"packed-refs\0").unwrap(),
+    ] {
+        match fstatat_nofollow(git_dir_fd.as_fd(), top) {
+            Ok(st) => {
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(GitIngestError::UnsafeGitDir(
+                        "symlink in git metadata is rejected",
+                    ));
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(GitIngestError::Io(e)),
         }
     }
 
-    Ok((
-        git_dir,
-        RepoScope {
-            dev: gd_meta.dev(),
-            ino: gd_meta.ino(),
-        },
-    ))
+    // Validate `objects` and `refs` subtrees relative to `git_dir_fd` via openat(O_NOFOLLOW).
+    for sub in [
+        CStr::from_bytes_with_nul(b"objects\0").unwrap(),
+        CStr::from_bytes_with_nul(b"refs\0").unwrap(),
+    ] {
+        match openat_fd(
+            git_dir_fd.as_fd(),
+            sub,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(sub_fd) => {
+                let st = fstat_fd(sub_fd.as_fd())?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err(GitIngestError::UnsafeGitDir(
+                        "symlink inside git_dir is rejected",
+                    ));
+                }
+                reject_symlinks_recursive_fd(sub_fd.as_fd(), 0)?;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(GitIngestError::UnsafeGitDir(
+                    "symlink inside git_dir is rejected",
+                ));
+            }
+            Err(e) => return Err(GitIngestError::Io(e)),
+        }
+    }
+
+    let scope = RepoScope {
+        dev: gd_st.st_dev,
+        ino: gd_st.st_ino,
+    };
+    Ok((git_dir, git_dir_fd, scope))
 }
 
-fn reject_symlinks_recursive(dir: &Path, depth: usize) -> Result<(), GitIngestError> {
+fn reject_symlinks_recursive_fd(dir_fd: BorrowedFd<'_>, depth: usize) -> Result<(), GitIngestError> {
     if depth > 32 {
         return Err(GitIngestError::UnsafeGitDir("excessive git_dir nesting"));
     }
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() {
-        return Err(GitIngestError::UnsafeGitDir(
-            "symlink inside git_dir is rejected",
-        ));
+    let dot = CStr::from_bytes_with_nul(b".\0").unwrap();
+    let scan_fd = openat_fd(
+        dir_fd,
+        dot,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    )?;
+    let scan_raw = scan_fd.into_raw_fd();
+    let dir_ptr = unsafe { libc::fdopendir(scan_raw) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(scan_raw);
+        }
+        return Err(GitIngestError::Io(err));
     }
-    if !meta.is_dir() {
-        return Ok(());
-    }
-    for ent in fs::read_dir(dir)? {
-        let ent = ent?;
-        let p = ent.path();
-        let m = fs::symlink_metadata(&p)?;
-        if m.file_type().is_symlink() {
+    let dir_guard = DirGuard(dir_ptr);
+
+    loop {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let ent = unsafe { libc::readdir(dir_guard.0) };
+        if ent.is_null() {
+            let errno = unsafe { *libc::__errno_location() };
+            if errno != 0 {
+                return Err(GitIngestError::Io(io::Error::from_raw_os_error(errno)));
+            }
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let st = fstatat_nofollow(dir_fd, name_cstr)?;
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
             return Err(GitIngestError::UnsafeGitDir(
                 "symlink inside git_dir is rejected",
             ));
         }
-        if m.is_dir() {
-            reject_symlinks_recursive(&p, depth + 1)?;
+        if ftype == libc::S_IFDIR {
+            let child_fd = match openat_fd(
+                dir_fd,
+                name_cstr,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(fd) => fd,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                    return Err(GitIngestError::UnsafeGitDir(
+                        "symlink inside git_dir is rejected",
+                    ));
+                }
+                Err(e) => return Err(GitIngestError::Io(e)),
+            };
+            let child_st = fstat_fd(child_fd.as_fd())?;
+            if (child_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(GitIngestError::UnsafeGitDir(
+                    "symlink inside git_dir is rejected",
+                ));
+            }
+            reject_symlinks_recursive_fd(child_fd.as_fd(), depth + 1)?;
         }
     }
     Ok(())
 }
 
-/// Parse `git_dir/config` strictly without evaluating includes or external commands.
-/// Fails closed on `repositoryformatversion > 1`, `[include]`/`[includeIf]`, SHA-256,
-/// promisor/partial-clone, reftable, or unknown `extensions.*`.
-fn validate_git_config(git_dir: &Path) -> Result<(), GitIngestError> {
-    let cfg_path = git_dir.join("config");
-    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
-        return Ok(());
+/// Parse `git_dir/config` strictly via `openat(git_dir_fd, "config", O_NOFOLLOW)` without
+/// evaluating includes or external commands. Fails closed on `repositoryformatversion > 1`,
+/// `[include]`/`[includeIf]`, SHA-256, promisor/partial-clone, reftable, or unknown `extensions.*`.
+fn validate_git_config(git_dir_fd: BorrowedFd<'_>) -> Result<(), GitIngestError> {
+    let raw = match read_regular_file_at(git_dir_fd, "config", 2 * 1024 * 1024) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(()),
+        Err(OpenAtFileError::Unsafe(msg)) => return Err(GitIngestError::UnsafeGitDir(msg)),
+        Err(OpenAtFileError::Oversized) => {
+            return Err(GitIngestError::UnsupportedRepoConfig(
+                "invalid or oversized git config",
+            ));
+        }
+        Err(OpenAtFileError::Io(e)) => return Err(GitIngestError::Io(e)),
     };
-    if meta.file_type().is_symlink() || meta.len() > 2 * 1024 * 1024 {
-        return Err(GitIngestError::UnsupportedRepoConfig(
-            "invalid or oversized git config",
-        ));
-    }
-    let raw = fs::read_to_string(&cfg_path)?;
     let mut section = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -846,7 +1153,7 @@ fn validate_git_config(git_dir: &Path) -> Result<(), GitIngestError> {
 /// Strictly resolve a revision expression (`HEAD`, branch/tag/full ref, 40-hex OID, `~N`, `^`,
 /// `^{tree}`, `^{commit}`) into `(Option<commit_oid>, tree_oid, Option<commit_time_secs>)`.
 fn resolve_rev_to_tree(
-    git_dir: &Path,
+    git_dir_fd: BorrowedFd<'_>,
     handle: &gix_odb::Handle,
     rev: &str,
     max_obj_bytes: u64,
@@ -862,7 +1169,7 @@ fn resolve_rev_to_tree(
         ObjectId::from_hex(base_part.as_bytes())
             .map_err(|_| GitIngestError::RevNotFound(rev.to_string()))?
     } else {
-        resolve_ref_name(git_dir, base_part)?
+        resolve_ref_name(git_dir_fd, base_part)?
     };
 
     // Peel tags & walk first-parent ancestors if `~N`/`^` was requested.
@@ -965,7 +1272,7 @@ fn peel_tags(
     Err(GitIngestError::LimitExceeded("tag peel depth exceeded"))
 }
 
-fn resolve_ref_name(git_dir: &Path, name: &str) -> Result<ObjectId, GitIngestError> {
+fn resolve_ref_name(git_dir_fd: BorrowedFd<'_>, name: &str) -> Result<ObjectId, GitIngestError> {
     validate_safe_ref_name(name)?;
     let candidates: Vec<String> = if name == "HEAD" || name.starts_with("refs/") {
         vec![name.to_string()]
@@ -979,7 +1286,7 @@ fn resolve_ref_name(git_dir: &Path, name: &str) -> Result<ObjectId, GitIngestErr
     };
 
     for cand in candidates {
-        if let Some(oid) = read_ref_following_symrefs(git_dir, &cand, 0)? {
+        if let Some(oid) = read_ref_following_symrefs(git_dir_fd, &cand, 0)? {
             return Ok(oid);
         }
     }
@@ -1000,7 +1307,7 @@ fn validate_safe_ref_name(name: &str) -> Result<(), GitIngestError> {
 }
 
 fn read_ref_following_symrefs(
-    git_dir: &Path,
+    git_dir_fd: BorrowedFd<'_>,
     ref_name: &str,
     depth: usize,
 ) -> Result<Option<ObjectId>, GitIngestError> {
@@ -1009,42 +1316,48 @@ fn read_ref_following_symrefs(
     }
     validate_safe_ref_name(ref_name)?;
 
-    // 1. Loose ref file
-    let loose = git_dir.join(ref_name);
-    if let Ok(meta) = fs::symlink_metadata(&loose) {
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+    // 1. Loose ref file (opened strictly relative to `git_dir_fd` with `O_NOFOLLOW`)
+    match read_regular_file_at(git_dir_fd, ref_name, 4096) {
+        Ok(Some(text)) => {
+            let trimmed = text.trim();
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                return read_ref_following_symrefs(git_dir_fd, target.trim(), depth + 1);
+            }
+            let oid = ObjectId::from_hex(trimmed.as_bytes())
+                .map_err(|_| GitIngestError::RevNotFound(ref_name.to_string()))?;
+            return Ok(Some(oid));
+        }
+        Ok(None) => {}
+        Err(OpenAtFileError::Unsafe(_)) | Err(OpenAtFileError::Oversized) => {
             return Err(GitIngestError::UnsafeGitDir("invalid loose ref"));
         }
-        let text = fs::read_to_string(&loose)?;
-        let trimmed = text.trim();
-        if let Some(target) = trimmed.strip_prefix("ref:") {
-            return read_ref_following_symrefs(git_dir, target.trim(), depth + 1);
-        }
-        let oid = ObjectId::from_hex(trimmed.as_bytes())
-            .map_err(|_| GitIngestError::RevNotFound(ref_name.to_string()))?;
-        return Ok(Some(oid));
+        Err(OpenAtFileError::Io(e)) => return Err(GitIngestError::Io(e)),
     }
 
-    // 2. packed-refs file
-    let packed = git_dir.join("packed-refs");
-    if let Ok(meta) = fs::symlink_metadata(&packed) {
-        if meta.file_type().is_symlink() || meta.len() > MAX_PACKED_REFS_BYTES {
-            return Err(GitIngestError::UnsafeGitDir("invalid or oversized packed-refs"));
-        }
-        let content = fs::read_to_string(&packed)?;
-        for line in content.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with('#') || l.starts_with('^') {
-                continue;
-            }
-            if let Some((hex, rname)) = l.split_once(' ') {
-                if rname == ref_name {
-                    let oid = ObjectId::from_hex(hex.as_bytes())
-                        .map_err(|_| GitIngestError::RevNotFound(ref_name.to_string()))?;
-                    return Ok(Some(oid));
+    // 2. packed-refs file (opened strictly relative to `git_dir_fd` with `O_NOFOLLOW`)
+    match read_regular_file_at(git_dir_fd, "packed-refs", MAX_PACKED_REFS_BYTES) {
+        Ok(Some(content)) => {
+            for line in content.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with('^') {
+                    continue;
+                }
+                if let Some((hex, rname)) = l.split_once(' ') {
+                    if rname == ref_name {
+                        let oid = ObjectId::from_hex(hex.as_bytes())
+                            .map_err(|_| GitIngestError::RevNotFound(ref_name.to_string()))?;
+                        return Ok(Some(oid));
+                    }
                 }
             }
         }
+        Ok(None) => {}
+        Err(OpenAtFileError::Unsafe(_)) | Err(OpenAtFileError::Oversized) => {
+            return Err(GitIngestError::UnsafeGitDir(
+                "invalid or oversized packed-refs",
+            ));
+        }
+        Err(OpenAtFileError::Io(e)) => return Err(GitIngestError::Io(e)),
     }
 
     Ok(None)

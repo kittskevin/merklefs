@@ -22,11 +22,17 @@ pub struct RepoScope {
     pub ino: u64,
 }
 
+pub const TREE_CACHE_ENTRY_BYTES: usize = 80;
+
 #[derive(Debug, Clone, Copy)]
 pub struct TreeCacheEntry {
     pub shard_id: Hash256,
     pub expanded_files: u64,
     pub expanded_bytes: u64,
+    pub max_tree_bytes: u64,
+    pub max_dir_entries: u64,
+    pub max_blob_bytes: u64,
+    pub max_subtree_depth: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,21 +109,29 @@ impl<'a> GitMapCache<'a> {
 
     pub fn get_tree(&self, key: Hash256) -> Option<TreeCacheEntry> {
         let bytes = fs::read(self.tree_path(key)).ok()?;
-        if bytes.len() != 48 {
+        if bytes.len() != TREE_CACHE_ENTRY_BYTES {
             return None;
         }
         Some(TreeCacheEntry {
             shard_id: Hash256(bytes[0..32].try_into().unwrap()),
             expanded_files: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
             expanded_bytes: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            max_tree_bytes: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            max_dir_entries: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+            max_blob_bytes: u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
+            max_subtree_depth: u64::from_le_bytes(bytes[72..80].try_into().unwrap()),
         })
     }
 
     pub fn put_tree(&self, key: Hash256, entry: TreeCacheEntry) {
-        let mut buf = [0u8; 48];
+        let mut buf = [0u8; TREE_CACHE_ENTRY_BYTES];
         buf[0..32].copy_from_slice(entry.shard_id.as_bytes());
         buf[32..40].copy_from_slice(&entry.expanded_files.to_le_bytes());
         buf[40..48].copy_from_slice(&entry.expanded_bytes.to_le_bytes());
+        buf[48..56].copy_from_slice(&entry.max_tree_bytes.to_le_bytes());
+        buf[56..64].copy_from_slice(&entry.max_dir_entries.to_le_bytes());
+        buf[64..72].copy_from_slice(&entry.max_blob_bytes.to_le_bytes());
+        buf[72..80].copy_from_slice(&entry.max_subtree_depth.to_le_bytes());
         let _ = write_atomic(self.cas.root(), &self.tree_path(key), &buf);
     }
 

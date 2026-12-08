@@ -10,6 +10,7 @@ gix-hash = { version = "0.29", features = ["sha1"] }
 gix-object = "0.67"
 gix-odb = "0.88"
 gix-pack = { version = "0.78", features = ["pack-cache-lru-dynamic"] }
+libc = "0.2"
 merklefs-cas = { path = "../merklefs-cas" }
 merklefs-format = { path = "../merklefs-format" }
 merklefs-index = { path = "../merklefs-index" }

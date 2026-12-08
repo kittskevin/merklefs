@@ -183,12 +183,33 @@ pub fn lookup_prolly_dir(
     Ok(cur.binary_search_index(name).map(|i| (cur, i)))
 }
 
+/// Check whether a trailing chunk `last_slice` produced by `split_prolly_chunks`
+/// provably ends with a canonical chunk boundary right before `next_entry`.
+fn chunk_aligns_before_next(last_slice: &[DirEntryInput], next_entry: &DirEntryInput) -> bool {
+    if last_slice.is_empty() {
+        return true;
+    }
+    if last_slice.len() >= MIN_LEAF_ENTRIES && is_prolly_boundary(&last_slice.last().unwrap().name)
+    {
+        return true;
+    }
+    if last_slice.len() >= MAX_LEAF_ENTRIES {
+        return true;
+    }
+    let slice_bytes: usize = DIR_HEADER_LEN
+        + last_slice
+            .iter()
+            .map(DirEntryInput::encoded_bytes_cost)
+            .sum::<usize>();
+    slice_bytes + next_entry.encoded_bytes_cost() > MAX_SHARD_BYTES
+}
+
 /// Edit-local update of a Prolly directory: applies `edits` (`Some(entry)` = upsert, `None` = delete)
 /// while preserving untouched leaves and producing the **exact canonical root** as a full rebuild.
 ///
 /// For small directories (single leaf), updates in place; for multi-level Prolly trees,
-/// updates only the touched leaf chunks + adjacent boundary spans where a Prolly boundary
-/// could shift (at most `MIN_LEAF_ENTRIES` neighbors), keeping untouched chunks deduplicated.
+/// rechunks touched spans and expands rightward across non-boundary capacity splits until
+/// the chunk boundary realigns with an untouched leaf boundary (or the end of the directory).
 pub fn update_prolly_dir(
     root_id: Hash256,
     edits: &[(Vec<u8>, Option<DirEntryInput>)],
@@ -224,7 +245,7 @@ pub fn update_prolly_dir(
     collect_leaf_refs(&root, loader, 0, &mut leaves)?;
 
     // Determine which leaf indices are touched by any edit (plus immediate left/right neighbor
-    // so content-defined Prolly split boundaries re-converge canonically).
+    // so byte-capacity splits and Prolly split boundaries re-converge canonically).
     let mut dirty_leaf = vec![false; leaves.len()];
     for (key, _) in edits {
         let pos = leaves.partition_point(|(min_k, _)| min_k.as_slice() <= key.as_slice());
@@ -245,9 +266,9 @@ pub fn update_prolly_dir(
     }
 
     // Walk contiguous spans: untouched leaves are reused verbatim (zero decode/re-encode!);
-    // dirty spans are merged with edits and re-chunked canonically.
+    // dirty spans are merged with edits and re-chunked canonically, expanding rightward
+    // across capacity-split runs until the new boundary aligns with an untouched leaf.
     let mut new_leaf_entries: Vec<DirEntryInput> = Vec::with_capacity(leaves.len());
-    let mut total_entries_estimate: usize = 0;
     let mut i = 0usize;
     while i < leaves.len() {
         if !dirty_leaf[i] {
@@ -255,7 +276,6 @@ pub fn update_prolly_dir(
                 leaves[i].0.clone(),
                 leaves[i].1,
             ));
-            total_entries_estimate += MIN_LEAF_ENTRIES;
             i += 1;
             continue;
         }
@@ -264,14 +284,14 @@ pub fn update_prolly_dir(
         while i < leaves.len() && dirty_leaf[i] {
             i += 1;
         }
-        let span_end = i;
+        let mut span_end = i;
 
         let span_min: Option<&[u8]> = if span_start == 0 {
             None
         } else {
             Some(leaves[span_start].0.as_slice())
         };
-        let span_max: Option<&[u8]> = if span_end < leaves.len() {
+        let mut applied_max: Option<&[u8]> = if span_end < leaves.len() {
             Some(leaves[span_end].0.as_slice())
         } else {
             None
@@ -286,7 +306,7 @@ pub fn update_prolly_dir(
         }
         for (&k, &v) in &edit_map {
             let in_lower = span_min.is_none_or(|lo| k >= lo);
-            let in_upper = span_max.is_none_or(|hi| k < hi);
+            let in_upper = applied_max.is_none_or(|hi| k < hi);
             if in_lower && in_upper {
                 match v {
                     Some(entry) => {
@@ -299,21 +319,87 @@ pub fn update_prolly_dir(
             }
         }
 
-        let sorted_span: Vec<DirEntryInput> = merged.into_values().collect();
-        total_entries_estimate += sorted_span.len();
+        let mut tail: Vec<DirEntryInput> = merged.into_values().collect();
+        let mut emitted_any_in_span = false;
 
-        // If the entire directory shrank into one span that fits in a single leaf, collapse cleanly.
-        if span_start == 0 && span_end == leaves.len() {
-            return build_prolly_sorted(&sorted_span, sink);
+        loop {
+            if span_end == leaves.len() {
+                // If the entire directory was covered in a single span, delegate directly so
+                // single-leaf collapse matches `build_prolly_sorted`.
+                if span_start == 0 && !emitted_any_in_span {
+                    return build_prolly_sorted(&tail, sink);
+                }
+                let ranges = split_prolly_chunks(&tail);
+                for (s, e) in ranges {
+                    let slice = &tail[s..e];
+                    let (leaf_id, leaf_bytes) = DirShardBuilder::encode(false, slice)?;
+                    sink.put_shard(leaf_id, leaf_bytes)?;
+                    new_leaf_entries
+                        .push(DirEntryInput::radix_child(slice[0].name.clone(), leaf_id));
+                }
+                break;
+            }
+
+            let ranges = split_prolly_chunks(&tail);
+            if ranges.len() > 1 {
+                for &(s, e) in &ranges[..ranges.len() - 1] {
+                    let slice = &tail[s..e];
+                    let (leaf_id, leaf_bytes) = DirShardBuilder::encode(false, slice)?;
+                    sink.put_shard(leaf_id, leaf_bytes)?;
+                    new_leaf_entries
+                        .push(DirEntryInput::radix_child(slice[0].name.clone(), leaf_id));
+                    emitted_any_in_span = true;
+                }
+                let (last_s, _) = *ranges.last().unwrap();
+                tail = tail.split_off(last_s);
+            }
+
+            let next_leaf = loader.get_shard(leaves[span_end].1)?;
+            let can_stop = !dirty_leaf[span_end] && {
+                let next_first = next_leaf.entry(0).to_input();
+                chunk_aligns_before_next(&tail, &next_first)
+            };
+
+            if can_stop {
+                if !tail.is_empty() {
+                    let (leaf_id, leaf_bytes) = DirShardBuilder::encode(false, &tail)?;
+                    sink.put_shard(leaf_id, leaf_bytes)?;
+                    new_leaf_entries
+                        .push(DirEntryInput::radix_child(tail[0].name.clone(), leaf_id));
+                }
+                break;
+            }
+
+            let prev_max = applied_max;
+            span_end += 1;
+            applied_max = if span_end < leaves.len() {
+                Some(leaves[span_end].0.as_slice())
+            } else {
+                None
+            };
+
+            let mut ext: BTreeMap<Vec<u8>, DirEntryInput> = next_leaf
+                .iter()
+                .map(|e| (e.name.to_vec(), e.to_input()))
+                .collect();
+            for (&k, &v) in &edit_map {
+                let in_lower = prev_max.is_none_or(|lo| k >= lo);
+                let in_upper = applied_max.is_none_or(|hi| k < hi);
+                if in_lower && in_upper {
+                    match v {
+                        Some(entry) => {
+                            ext.insert(k.to_vec(), entry.clone());
+                        }
+                        None => {
+                            ext.remove(k);
+                        }
+                    }
+                }
+            }
+            tail.extend(ext.into_values());
         }
 
-        let ranges = split_prolly_chunks(&sorted_span);
-        for (s, e) in ranges {
-            let slice = &sorted_span[s..e];
-            let (leaf_id, leaf_bytes) = DirShardBuilder::encode(false, slice)?;
-            sink.put_shard(leaf_id, leaf_bytes)?;
-            new_leaf_entries.push(DirEntryInput::radix_child(slice[0].name.clone(), leaf_id));
-        }
+        i = span_end;
     }
 
     // If all leaves disappeared or collapsed to 1 leaf, return that leaf directly.
@@ -325,7 +411,43 @@ pub fn update_prolly_dir(
     if new_leaf_entries.len() == 1 {
         return Ok(new_leaf_entries[0].target_id);
     }
-    let _ = total_entries_estimate;
+
+    // If deletions shrank a multi-leaf directory so all entries fit in a single canonical leaf,
+    // collapse to a single leaf shard matching `build_prolly_sorted`. At most
+    // `MAX_LEAF_ENTRIES / MIN_LEAF_ENTRIES + 1` leaves can ever fit in one leaf.
+    if new_leaf_entries.len() <= (MAX_LEAF_ENTRIES / MIN_LEAF_ENTRIES) + 1 {
+        let mut total_count = 0usize;
+        let mut total_bytes = DIR_HEADER_LEN;
+        let mut loaded = Vec::with_capacity(new_leaf_entries.len());
+        let mut fits = true;
+        for le in &new_leaf_entries {
+            let leaf = loader.get_shard(le.target_id)?;
+            total_count += leaf.entry_count();
+            if total_count > MAX_LEAF_ENTRIES {
+                fits = false;
+                break;
+            }
+            for e in leaf.iter() {
+                total_bytes += e.to_input().encoded_bytes_cost();
+            }
+            if total_bytes > MAX_SHARD_BYTES {
+                fits = false;
+                break;
+            }
+            loaded.push(leaf);
+        }
+        if fits {
+            let mut all_entries = Vec::with_capacity(total_count);
+            for leaf in loaded {
+                for e in leaf.iter() {
+                    all_entries.push(e.to_input());
+                }
+            }
+            let (id, bytes) = DirShardBuilder::encode(false, &all_entries)?;
+            sink.put_shard(id, bytes)?;
+            return Ok(id);
+        }
+    }
 
     // Rebuild internal routing levels from `new_leaf_entries`.
     let mut parents = new_leaf_entries;

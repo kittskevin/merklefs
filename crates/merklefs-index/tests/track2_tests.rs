@@ -722,3 +722,50 @@ fn read_tree_entry_bytes_zero_pads_legacy_short_interior_chunk_and_continues() {
     );
     assert_eq!(&bytes[cs..], marker, "chunk 1 must stay aligned at offset chunk_size");
 }
+
+#[test]
+fn grep_byte_budget_skips_incomplete_prefix_to_prevent_anchor_false_positives() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("sample.txt"), b"foobar").unwrap();
+
+    let cas = CasStore::open(CasConfig::new(tmp.path().join("cas")), Arc::new(NoopFetcher)).unwrap();
+    let rep = ingest_dir(&cas, &src).unwrap();
+    let (idx, _) =
+        build_trigram_index(&cas, rep.root_shard_id, DEFAULT_MAX_INDEXED_FILE_BYTES).unwrap();
+
+    let mount = MountInstance::new(
+        MountConfig {
+            mount_id: "budget-anchor".into(),
+            root_shard_id: rep.root_shard_id,
+            scratch_root: tmp.path().join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let cache = TrigramIndexCache::new();
+    cache.insert_verified(rep.root_shard_id, Arc::new(idx));
+    let engine = SearchEngine::new(cache);
+
+    // File contains `foobar` (6 bytes). With `max_hydrate_bytes = 3`, only `foo` fits in budget;
+    // regex `foo\z` MUST NOT falsely match at the artificial byte-budget cut!
+    let mut opts = SearchOptions::default();
+    opts.max_hydrate_bytes = 3;
+    let res = engine.grep(&mount, r"foo\z", &opts).unwrap();
+    assert!(
+        res.matches.is_empty(),
+        "truncated prefix must never produce false-positive end-of-file anchor matches"
+    );
+    assert!(res.stats.budget_exceeded);
+    assert!(res.stats.truncated);
+
+    // Same check against a live dirty inode (LiveInode candidate path).
+    let (ino, _) = mount.lookup(ROOT_INO, b"sample.txt").unwrap();
+    mount.write(ino, 0, b"foobaz").unwrap();
+    let res_live = engine.grep(&mount, r"foo\z", &opts).unwrap();
+    assert!(res_live.matches.is_empty());
+    assert!(res_live.stats.budget_exceeded);
+    assert!(res_live.stats.truncated);
+}

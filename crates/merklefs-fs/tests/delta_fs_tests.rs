@@ -2651,4 +2651,81 @@ fn try_open_handle_local_only_revalidates_base_blob_under_write_lock() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn ingest_dir_and_ingest_dir_fd_preserve_symlinks_and_reject_symlink_root() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::symlink;
+
+    let tmp = temp_dir("ingest-confinement");
+    let external = tmp.join("external");
+    let src = tmp.join("src");
+    fs::create_dir_all(&external).unwrap();
+    fs::create_dir_all(src.join("nested")).unwrap();
+
+    fs::write(external.join("secret.txt"), b"DO_NOT_INGEST_OUTSIDE").unwrap();
+    fs::write(src.join("ok.txt"), b"inside-ok").unwrap();
+    symlink(external.join("secret.txt"), src.join("link_to_file")).unwrap();
+    symlink(&external, src.join("link_to_dir")).unwrap();
+    symlink("/nonexistent/dangling", src.join("nested/dangling")).unwrap();
+
+    let cas = setup_cas(&tmp);
+
+    // 1. Symlinked top-level root MUST be rejected by `ingest_dir` (O_DIRECTORY|O_NOFOLLOW -> ELOOP or ENOTDIR).
+    let root_link = tmp.join("src_symlink");
+    symlink(&src, &root_link).unwrap();
+    let err = ingest_dir(&cas, &root_link).unwrap_err();
+    assert!(
+        matches!(err, FsError::NotDir)
+            || matches!(err, FsError::Io(ref e) if e.raw_os_error() == Some(libc::ELOOP)),
+        "expected NotDir or ELOOP for symlinked root, got {err:?}"
+    );
+
+    // 2. Non-directory file MUST be rejected with FsError::NotDir by both ingest_dir and ingest_dir_fd.
+    assert!(matches!(
+        ingest_dir(&cas, &src.join("ok.txt")),
+        Err(FsError::NotDir)
+    ));
+    let reg_file = fs::File::open(src.join("ok.txt")).unwrap();
+    assert!(matches!(
+        ingest_dir_fd(&cas, reg_file.as_fd()),
+        Err(FsError::NotDir)
+    ));
+
+    // 3. Both `ingest_dir` and `ingest_dir_fd` MUST produce the exact same canonical root,
+    //    preserving every symlink as EntryKind::Symlink without following into `external/`.
+    let rep_path = ingest_dir(&cas, &src).unwrap();
+    let dir_file = fs::File::open(&src).unwrap();
+    let rep_fd = ingest_dir_fd(&cas, dir_file.as_fd()).unwrap();
+    assert_eq!(rep_path.root_shard_id, rep_fd.root_shard_id);
+    assert_eq!(rep_fd.dirs, 2, "must not descend into symlinked external dir");
+    assert_eq!(rep_fd.files_inline, 1, "must not follow symlinked external file");
+    assert_eq!(rep_fd.symlinks, 3);
+
+    for (name, expected_target) in [
+        (b"link_to_file".as_slice(), external.join("secret.txt").to_string_lossy().into_owned()),
+        (b"link_to_dir".as_slice(), external.to_string_lossy().into_owned()),
+    ] {
+        let (leaf, idx) = lookup_prolly_dir(rep_fd.root_shard_id, name, cas.as_ref())
+            .unwrap()
+            .expect("symlink entry missing");
+        let e = leaf.entry(idx);
+        assert_eq!(e.kind, merklefs_format::EntryKind::Symlink);
+        assert_eq!(e.inline_data, Some(expected_target.as_bytes()));
+    }
+
+    let (nested_leaf, nested_idx) = lookup_prolly_dir(rep_fd.root_shard_id, b"nested", cas.as_ref())
+        .unwrap()
+        .expect("nested dir missing");
+    let nested_id = nested_leaf.entry(nested_idx).target_id;
+    let (d_leaf, d_idx) = lookup_prolly_dir(nested_id, b"dangling", cas.as_ref())
+        .unwrap()
+        .expect("dangling symlink missing");
+    let d = d_leaf.entry(d_idx);
+    assert_eq!(d.kind, merklefs_format::EntryKind::Symlink);
+    assert_eq!(d.inline_data, Some(b"/nonexistent/dangling".as_slice()));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+
 

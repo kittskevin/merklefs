@@ -1621,7 +1621,8 @@ fn sweep_git_map_dir(
             for ent in files.flatten() {
                 let p = ent.path();
                 let keep = match fs::read(&p) {
-                    Ok(bytes) if is_tree && bytes.len() == 48 => {
+                    // Must match `merklefs_git::cache::TREE_CACHE_ENTRY_BYTES` (80 bytes).
+                    Ok(bytes) if is_tree && bytes.len() == 80 => {
                         let id = Hash256(bytes[0..32].try_into().unwrap());
                         reachable.contains(&(ObjectKind::DirShard, id))
                     }

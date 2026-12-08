@@ -843,6 +843,7 @@ dependencies = [
  "gix-object",
  "gix-odb",
  "gix-pack",
+ "libc",
  "merklefs-cas",
  "merklefs-cas-rpc",
  "merklefs-format",

@@ -500,3 +500,130 @@ fn security_confinement_sha1_integrity_dot_git_symlinks_and_dag_bomb() {
         Err(GitIngestError::LimitExceeded(_))
     ));
 }
+
+#[test]
+fn openat_nofollow_rejects_symlinked_git_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let cas = CasStore::open(CasConfig::new(tmp.path().join("cas")), Arc::new(NoopFetcher)).unwrap();
+
+    let make_repo = |name: &str| {
+        let p = tmp.path().join(name);
+        fs::create_dir_all(&p).unwrap();
+        git(&p, &["init", "-b", "main"]);
+        fs::write(p.join("ok.txt"), b"hello\n").unwrap();
+        git(&p, &["add", "-A"]);
+        git(&p, &["commit", "-m", "init"]);
+        p
+    };
+
+    // 1. Symlinked HEAD
+    let r_head = make_repo("sym_head");
+    let ext_head = tmp.path().join("ext_HEAD");
+    fs::write(&ext_head, "ref: refs/heads/main\n").unwrap();
+    fs::remove_file(r_head.join(".git/HEAD")).unwrap();
+    symlink(&ext_head, r_head.join(".git/HEAD")).unwrap();
+    assert!(matches!(
+        ingest_git_rev(&cas, &r_head, "HEAD", &GitIngestOptions::default()),
+        Err(GitIngestError::UnsafeGitDir(_))
+    ));
+
+    // 2. Symlinked config
+    let r_cfg = make_repo("sym_config");
+    let ext_cfg = tmp.path().join("ext_config");
+    fs::copy(r_cfg.join(".git/config"), &ext_cfg).unwrap();
+    fs::remove_file(r_cfg.join(".git/config")).unwrap();
+    symlink(&ext_cfg, r_cfg.join(".git/config")).unwrap();
+    assert!(matches!(
+        ingest_git_rev(&cas, &r_cfg, "HEAD", &GitIngestOptions::default()),
+        Err(GitIngestError::UnsafeGitDir(_))
+    ));
+
+    // 3. Symlinked packed-refs
+    let r_packed = make_repo("sym_packed_refs");
+    git(&r_packed, &["pack-refs", "--all"]);
+    let ext_packed = tmp.path().join("ext_packed_refs");
+    fs::copy(r_packed.join(".git/packed-refs"), &ext_packed).unwrap();
+    fs::remove_file(r_packed.join(".git/packed-refs")).unwrap();
+    symlink(&ext_packed, r_packed.join(".git/packed-refs")).unwrap();
+    assert!(matches!(
+        ingest_git_rev(&cas, &r_packed, "HEAD", &GitIngestOptions::default()),
+        Err(GitIngestError::UnsafeGitDir(_))
+    ));
+
+    // 4. Symlinked loose ref (refs/heads/main)
+    let r_loose = make_repo("sym_loose_ref");
+    let ext_ref = tmp.path().join("ext_main_ref");
+    fs::copy(r_loose.join(".git/refs/heads/main"), &ext_ref).unwrap();
+    fs::remove_file(r_loose.join(".git/refs/heads/main")).unwrap();
+    symlink(&ext_ref, r_loose.join(".git/refs/heads/main")).unwrap();
+    assert!(matches!(
+        ingest_git_rev(&cas, &r_loose, "HEAD", &GitIngestOptions::default()),
+        Err(GitIngestError::UnsafeGitDir(_))
+    ));
+
+    // 5. Symlinked objects/info/alternates
+    let r_alt = make_repo("sym_alternates");
+    fs::create_dir_all(r_alt.join(".git/objects/info")).unwrap();
+    let ext_alt = tmp.path().join("ext_alt");
+    fs::write(&ext_alt, "").unwrap();
+    symlink(&ext_alt, r_alt.join(".git/objects/info/alternates")).unwrap();
+    assert!(matches!(
+        ingest_git_rev(&cas, &r_alt, "HEAD", &GitIngestOptions::default()),
+        Err(GitIngestError::UnsafeGitDir(_))
+    ));
+}
+
+#[test]
+fn git_map_cache_enforces_stricter_policy_limits_on_warm_hit() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(work.join("sub")).unwrap();
+    git(&work, &["init", "-b", "main"]);
+
+    // Subtree with 5 entries including a 12 KiB blob.
+    for i in 0..4 {
+        fs::write(work.join(format!("sub/f_{i}.txt")), format!("file {i}\n")).unwrap();
+    }
+    fs::write(work.join("sub/big.bin"), vec![b'Z'; 12 * 1024]).unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "init"]);
+
+    let cas = CasStore::open(CasConfig::new(tmp.path().join("cas")), Arc::new(NoopFetcher)).unwrap();
+
+    // 1. Warm the git-map/v1 cache with generous limits.
+    let generous = GitIngestOptions::default();
+    let r1 = ingest_git_rev(&cas, &work, "HEAD", &generous).unwrap();
+    assert_eq!(r1.dirs_reused, 0);
+
+    // 2. Re-ingest with stricter max_dir_entries (2 < 5) -> MUST fail LimitExceeded!
+    let mut strict_entries = GitIngestOptions::default();
+    strict_entries.max_dir_entries = 2;
+    assert!(matches!(
+        ingest_git_rev(&cas, &work, "HEAD", &strict_entries),
+        Err(GitIngestError::LimitExceeded(_))
+    ));
+
+    // 3. Re-ingest with stricter max_blob_bytes (4096 < 12288) -> MUST fail LimitExceeded!
+    let mut strict_blob = GitIngestOptions::default();
+    strict_blob.max_blob_bytes = 4096;
+    assert!(matches!(
+        ingest_git_rev(&cas, &work, "HEAD", &strict_blob),
+        Err(GitIngestError::LimitExceeded(_))
+    ));
+
+    // 4. Re-ingest with stricter max_tree_bytes (16) -> MUST fail LimitExceeded!
+    let mut strict_tree = GitIngestOptions::default();
+    strict_tree.max_tree_bytes = 16;
+    assert!(matches!(
+        ingest_git_rev(&cas, &work, "HEAD", &strict_tree),
+        Err(GitIngestError::LimitExceeded(_))
+    ));
+
+    // 5. Re-ingest with tighter-but-sufficient limits -> MUST still reuse warm cache!
+    let mut fits = GitIngestOptions::default();
+    fits.max_dir_entries = 10;
+    fits.max_blob_bytes = 32 * 1024;
+    let r2 = ingest_git_rev(&cas, &work, "HEAD", &fits).unwrap();
+    assert_eq!(r2.root_shard_id, r1.root_shard_id);
+    assert!(r2.dirs_reused >= 1, "expected warm cache reuse when within stricter limits");
+}

@@ -519,16 +519,14 @@ impl SearchEngine {
             let remaining_budget = (opts.max_hydrate_bytes - bytes_hydrated)
                 .min(usize::MAX as u64) as usize;
 
+            let mut file_truncated = false;
             let buf_opt: Option<Vec<u8>> = match source {
                 CandidateSource::LiveInode { ino } => {
                     dirty_files_scanned += 1;
                     match mount.read_file_bytes(ino, remaining_budget)? {
                         Some((bytes, file_trunc)) => {
                             bytes_hydrated += bytes.len() as u64;
-                            if file_trunc {
-                                budget_exceeded = true;
-                                truncated = true;
-                            }
+                            file_truncated = file_trunc;
                             Some(bytes)
                         }
                         None => None, // Concurrently unlinked
@@ -546,10 +544,7 @@ impl SearchEngine {
                     Some((bytes, file_trunc, b_opened, b_bytes)) => {
                         blobs_opened += b_opened;
                         bytes_hydrated += b_bytes;
-                        if file_trunc {
-                            budget_exceeded = true;
-                            truncated = true;
-                        }
+                        file_truncated = file_trunc;
                         Some(bytes)
                     }
                     None => None,
@@ -559,13 +554,16 @@ impl SearchEngine {
                         read_tree_entry_bytes(mount.cas(), &entry, remaining_budget)?;
                     blobs_opened += b_opened;
                     bytes_hydrated += b_bytes;
-                    if file_trunc {
-                        budget_exceeded = true;
-                        truncated = true;
-                    }
+                    file_truncated = file_trunc;
                     Some(bytes)
                 }
             };
+
+            if file_truncated {
+                budget_exceeded = true;
+                truncated = true;
+                break;
+            }
 
             candidates_checked += 1;
             let Some(buf) = buf_opt else {

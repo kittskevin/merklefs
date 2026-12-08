@@ -123,6 +123,10 @@ static void shim_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *
 static void shim_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
                          int to_set, struct fuse_file_info *fi) {
     (void)fi;
+    if (to_set & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)) {
+        fuse_reply_err(req, EPERM);
+        return;
+    }
     mk_callbacks_t *cb = (mk_callbacks_t *)fuse_req_userdata(req);
     int valid = 0;
     uint32_t mode = 0;

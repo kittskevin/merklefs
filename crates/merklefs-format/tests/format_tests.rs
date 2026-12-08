@@ -300,3 +300,87 @@ fn extent_shard_roundtrip_holes_and_validator() {
     // Wrong chunk_count rejected
     assert!(ExtentShardBuilder::encode(file_size, cs, &[c0, c1, c2]).is_err());
 }
+
+#[test]
+fn update_prolly_dir_reconverges_canonically_across_consecutive_capacity_split_leaves() {
+    let is_boundary = |name: &[u8]| -> bool {
+        let h = blake3::hash(name);
+        let v = u32::from_le_bytes(h.as_bytes()[0..4].try_into().unwrap());
+        (v & prolly::PROLLY_SPLIT_MASK) == 0
+    };
+
+    // Generate > 4 * MAX_LEAF_ENTRIES sorted entries where NO key triggers `is_prolly_boundary`,
+    // forcing 5 consecutive hard-capacity-split leaves.
+    let target_count = MAX_LEAF_ENTRIES * 4 + 200;
+    let mut entries: Vec<DirEntryInput> = Vec::with_capacity(target_count);
+    let mut seq = 1u32;
+    while entries.len() < target_count {
+        let name = format!("k_{seq:06}.txt").into_bytes();
+        seq += 1;
+        if !is_boundary(&name) {
+            entries.push(DirEntryInput::file_inline(name, 0o644, 1, b"v".to_vec()));
+        }
+    }
+
+    let store = MemStore::default();
+    let root0 = build_prolly_dir(&entries, &store).unwrap();
+    let root0_shard = store.get_shard(root0).unwrap();
+    assert!(root0_shard.is_radix_internal());
+    assert_eq!(root0_shard.entry_count(), 5, "expected 5 consecutive capacity-split leaves");
+
+    // 1. Insert a new non-boundary key into leaf 0 (before the very first entry):
+    //    shifts EVERY subsequent capacity boundary across all 5 leaves!
+    let mut insert_name = b"a_000000.txt".to_vec();
+    let mut n = 0u32;
+    while is_boundary(&insert_name) {
+        n += 1;
+        insert_name = format!("a_{n:06}.txt").into_bytes();
+    }
+    let insert_entry = DirEntryInput::file_inline(insert_name.clone(), 0o644, 2, b"new".to_vec());
+
+    let updated_ins = update_prolly_dir(
+        root0,
+        &[(insert_name.clone(), Some(insert_entry.clone()))],
+        &store,
+        &store,
+    )
+    .unwrap();
+    let mut expected_ins = entries.clone();
+    expected_ins.insert(0, insert_entry);
+    let canonical_ins = build_prolly_dir(&expected_ins, &store).unwrap();
+    assert_eq!(
+        updated_ins, canonical_ins,
+        "insert in leaf 0 across consecutive capacity-split leaves MUST match build_prolly_dir"
+    );
+
+    // 2. Delete a key from leaf 0 via `update_prolly_dir`:
+    //    pulls 1 entry left across EVERY subsequent capacity-split leaf!
+    let del_key = expected_ins[5].name.clone();
+    let updated_del = update_prolly_dir(
+        updated_ins,
+        &[(del_key.clone(), None)],
+        &store,
+        &store,
+    )
+    .unwrap();
+    expected_ins.remove(5);
+    let canonical_del = build_prolly_dir(&expected_ins, &store).unwrap();
+    assert_eq!(
+        updated_del, canonical_del,
+        "delete in leaf 0 across consecutive capacity-split leaves MUST match build_prolly_dir"
+    );
+
+    // 3. Delete enough entries so the entire directory shrinks back to <= MAX_LEAF_ENTRIES:
+    //    must collapse cleanly to the exact canonical single-leaf root of `build_prolly_dir`.
+    let deletes: Vec<(Vec<u8>, Option<DirEntryInput>)> = expected_ins[..expected_ins.len() - 500]
+        .iter()
+        .map(|e| (e.name.clone(), None))
+        .collect();
+    let updated_collapse = update_prolly_dir(updated_del, &deletes, &store, &store).unwrap();
+    let remaining = &expected_ins[expected_ins.len() - 500..];
+    let canonical_collapse = build_prolly_dir(remaining, &store).unwrap();
+    assert_eq!(
+        updated_collapse, canonical_collapse,
+        "shrinking below MAX_LEAF_ENTRIES MUST collapse to canonical single-leaf root"
+    );
+}

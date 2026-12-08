@@ -437,3 +437,87 @@ fn live_fuse_busy_unmount_completes_promptly() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn live_fuse_setattr_rejects_chown_eperm_and_preserves_chmod_utimens_truncate() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::write("/sys/module/fuse/parameters/enable_uring", "1");
+
+    let tmp = temp_dir("setattr-chown");
+    let src = tmp.join("src");
+    let mnt_dir = tmp.join("mnt");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&mnt_dir).unwrap();
+    fs::write(src.join("file.txt"), b"0123456789").unwrap();
+
+    let cas = CasStore::open(CasConfig::new(tmp.join("cas")), Arc::new(NoopFetcher)).unwrap();
+    let ingested = ingest_dir(&cas, &src).unwrap();
+    let m = MountInstance::new(
+        MountConfig {
+            mount_id: "fuse-chown".into(),
+            root_shard_id: ingested.root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    let handle = mount_merklefs(Arc::clone(&m), &mnt_dir, FuseMountOptions::default()).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let fpath = mnt_dir.join("file.txt");
+    let cpath = CString::new(fpath.as_os_str().as_bytes()).unwrap();
+
+    // 1. chown (UID, GID, and both) MUST fail with EPERM rather than silently succeeding.
+    for (uid, gid) in [(1000u32, 1000u32), (1000u32, u32::MAX), (u32::MAX, 1000u32)] {
+        let rc = unsafe { libc::chown(cpath.as_ptr(), uid, gid) };
+        assert_eq!(rc, -1, "chown({uid}, {gid}) must fail");
+        let err = std::io::Error::last_os_error();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EPERM),
+            "expected EPERM from chown({uid}, {gid}), got {err:?}"
+        );
+    }
+
+    // 2. chmod continues to work.
+    fs::set_permissions(&fpath, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(fs::metadata(&fpath).unwrap().mode() & 0o7777, 0o755);
+
+    // 3. utimensat (setting both ATIME and MTIME, as `touch` does) continues to work.
+    let times = [
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_123,
+            tv_nsec: 456_000_000,
+        },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat failed: {:?}",
+        std::io::Error::last_os_error()
+    );
+    let meta = fs::metadata(&fpath).unwrap();
+    assert_eq!(meta.mtime(), 1_700_000_123);
+    assert_eq!(meta.mtime_nsec(), 456_000_000);
+
+    // 4. truncate continues to work.
+    OpenOptions::new()
+        .write(true)
+        .open(&fpath)
+        .unwrap()
+        .set_len(4)
+        .unwrap();
+    assert_eq!(fs::read(&fpath).unwrap(), b"0123");
+
+    drop(handle);
+    let _ = fs::remove_dir_all(&tmp);
+}
