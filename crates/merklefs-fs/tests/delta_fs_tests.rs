@@ -2727,5 +2727,601 @@ fn ingest_dir_and_ingest_dir_fd_preserve_symlinks_and_reject_symlink_root() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn aborted_snapshot_never_overwrites_newer_named_pin() {
+    use merklefs_cas::{CasError, MetaKind, ObjectFetcher, StagingWriter};
+    use std::io::{Read, Write};
+    use std::sync::{Condvar, Mutex};
+
+    struct PauseOnceBlobFetcher {
+        backing: Arc<CasStore>,
+        pause_blob: Hash256,
+        state: Mutex<(bool, bool, bool)>, // (triggered, entered, released)
+        cv: Condvar,
+    }
+
+    impl ObjectFetcher for PauseOnceBlobFetcher {
+        fn fetch_metadata(&self, kind: MetaKind, id: Hash256) -> Result<Vec<u8>, CasError> {
+            match kind {
+                MetaKind::DirShard => Ok(self.backing.ensure_dir_shard(id)?.as_bytes().to_vec()),
+                MetaKind::ExtentShard => {
+                    let path = self.backing.object_path(merklefs_cas::ObjectKind::ExtentShard, id);
+                    self.backing.ensure_extent_shard(id, None)?;
+                    std::fs::read(&path).map_err(CasError::Io)
+                }
+            }
+        }
+
+        fn fetch_payload(&self, id: Hash256, staging: &mut StagingWriter) -> Result<(), CasError> {
+            if id == self.pause_blob {
+                let mut st = self.state.lock().unwrap();
+                if !st.0 {
+                    st.0 = true;
+                    st.1 = true;
+                    self.cv.notify_all();
+                    while !st.2 {
+                        st = self.cv.wait(st).unwrap();
+                    }
+                }
+            }
+            let fd = self.backing.ensure_blob(id)?;
+            let mut f = fd.try_clone_file()?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                staging.write_all(&buf[..n])?;
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = temp_dir("aborted-snap-pin");
+    let backing_cas =
+        CasStore::open(CasConfig::new(tmp.join("backing_cas")), Arc::new(NoopFetcher)).unwrap();
+
+    let cs = DEFAULT_CHUNK_SIZE as usize;
+    let c0 = backing_cas.put_blob_bytes_local(&vec![0xAAu8; cs]).unwrap();
+    let c1 = backing_cas.put_blob_bytes_local(&vec![0xBBu8; cs]).unwrap();
+    let init_size = (cs as u64) * 2;
+    let (ext_id, ext_bytes) =
+        ExtentShardBuilder::encode(init_size, DEFAULT_CHUNK_SIZE, &[c0, c1]).unwrap();
+    backing_cas.put_extent_shard_local(ext_bytes).unwrap();
+    let root = build_prolly_dir(
+        &[DirEntryInput::file_chunked(
+            b"big.bin".to_vec(),
+            0o644,
+            init_size,
+            1,
+            ext_id,
+        )],
+        backing_cas.as_ref(),
+    )
+    .unwrap();
+
+    let fetcher = Arc::new(PauseOnceBlobFetcher {
+        backing: Arc::clone(&backing_cas),
+        pause_blob: c0,
+        state: Mutex::new((false, false, false)),
+        cv: Condvar::new(),
+    });
+    let cas = CasStore::open(
+        CasConfig::new(tmp.join("cas")),
+        Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>,
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "pin-race".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Shrink `big.bin` mid-chunk without reading `c0` locally; snapshot #1 must fetch `c0`
+    // during `materialize_snapshot`, pausing deterministically inside `PauseOnceBlobFetcher`.
+    let (big_ino, _) = mnt.lookup(ROOT_INO, b"big.bin").unwrap();
+    mnt.setattr(big_ino, None, Some(1024), None).unwrap();
+
+    let m1 = Arc::clone(&mnt);
+    let t1 = thread::spawn(move || m1.snapshot(Some("release")));
+
+    // Wait until snapshot #1 is paused inside Phase 2 (`frozen_gen == 1`).
+    {
+        let mut st = fetcher.state.lock().unwrap();
+        while !st.1 {
+            st = fetcher.cv.wait(st).unwrap();
+        }
+    }
+
+    // Abort snapshot #1, unlink `big.bin`, write `winner.txt`, and complete snapshot #2 with pin "release".
+    assert!(mnt.abort_snapshot(1));
+    mnt.unlink(ROOT_INO, b"big.bin").unwrap();
+    let (win_ino, _) = mnt.create(ROOT_INO, b"winner.txt", 0o644).unwrap();
+    mnt.write(win_ino, 0, b"SNAPSHOT_2_WINS").unwrap();
+    let snap2 = mnt.snapshot(Some("release")).unwrap();
+
+    // Release snapshot #1 so it finishes `materialize_snapshot` and reaches the commit phase.
+    {
+        let mut st = fetcher.state.lock().unwrap();
+        st.2 = true;
+        fetcher.cv.notify_all();
+    }
+
+    let res1 = t1.join().unwrap();
+    assert!(
+        matches!(res1, Err(FsError::Busy(_))),
+        "aborted snapshot #1 must fail with Busy, got {res1:?}"
+    );
+
+    // Durable pin `roots/release.root` MUST still point to snapshot #2 (NEVER overwritten by #1!).
+    let pin_hex = fs::read_to_string(tmp.join("cas/roots/release.root"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        pin_hex,
+        snap2.new_root_shard_id.to_hex(),
+        "aborted snapshot #1 overwrote snapshot #2's named pin!"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn create_mkdir_symlink_revalidate_against_concurrent_advance_base() {
+    use merklefs_cas::{CasError, MetaKind, ObjectFetcher, StagingWriter};
+    use merklefs_delta::RebasePlan;
+    use std::sync::{Condvar, Mutex};
+
+    struct PauseShardFetcher {
+        backing: Arc<CasStore>,
+        pause_shard: Hash256,
+        state: Mutex<(bool, bool, bool)>, // (armed, entered, released)
+        cv: Condvar,
+    }
+
+    impl ObjectFetcher for PauseShardFetcher {
+        fn fetch_metadata(&self, kind: MetaKind, id: Hash256) -> Result<Vec<u8>, CasError> {
+            if kind == MetaKind::DirShard && id == self.pause_shard {
+                let mut st = self.state.lock().unwrap();
+                if st.0 {
+                    st.0 = false;
+                    st.1 = true;
+                    self.cv.notify_all();
+                    while !st.2 {
+                        st = self.cv.wait(st).unwrap();
+                    }
+                }
+            }
+            match kind {
+                MetaKind::DirShard => Ok(self.backing.ensure_dir_shard(id)?.as_bytes().to_vec()),
+                MetaKind::ExtentShard => {
+                    let path = self.backing.object_path(merklefs_cas::ObjectKind::ExtentShard, id);
+                    self.backing.ensure_extent_shard(id, None)?;
+                    std::fs::read(&path).map_err(CasError::Io)
+                }
+            }
+        }
+
+        fn fetch_payload(&self, id: Hash256, _staging: &mut StagingWriter) -> Result<(), CasError> {
+            Err(CasError::NotFound(id))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        Create,
+        Mkdir,
+        Symlink,
+    }
+
+    for (op_name, op) in [
+        ("create", Op::Create),
+        ("mkdir", Op::Mkdir),
+        ("symlink", Op::Symlink),
+    ] {
+        let tmp = temp_dir(&format!("create-rebase-race-{op_name}"));
+        let backing_cas =
+            CasStore::open(CasConfig::new(tmp.join("backing_cas")), Arc::new(NoopFetcher)).unwrap();
+
+        // Subdir `d` initially contains only `seed.txt` (shard `d_v1` lives only in backing_cas).
+        let d_v1 = build_prolly_dir(
+            &[DirEntryInput::file_inline(
+                b"seed.txt".to_vec(),
+                0o644,
+                1,
+                b"seed".to_vec(),
+            )],
+            backing_cas.as_ref(),
+        )
+        .unwrap();
+        let root_v1 = build_prolly_dir(
+            &[DirEntryInput::dir(b"d".to_vec(), 0o755, 1, d_v1)],
+            backing_cas.as_ref(),
+        )
+        .unwrap();
+
+        let fetcher = Arc::new(PauseShardFetcher {
+            backing: Arc::clone(&backing_cas),
+            pause_shard: d_v1,
+            state: Mutex::new((true, false, false)),
+            cv: Condvar::new(),
+        });
+        let cas = CasStore::open(
+            CasConfig::new(tmp.join("cas")),
+            Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>,
+        )
+        .unwrap();
+
+        // Build `d_v2` (and `root_v2`) in local CAS where `race_name` is already committed in base!
+        let sub_inner = build_prolly_dir(
+            &[DirEntryInput::file_inline(
+                b"keep.txt".to_vec(),
+                0o644,
+                2,
+                b"DO_NOT_HIDE".to_vec(),
+            )],
+            cas.as_ref(),
+        )
+        .unwrap();
+        let committed_entry = match op {
+            Op::Create => DirEntryInput::file_inline(
+                b"race_name".to_vec(),
+                0o644,
+                2,
+                b"COMMITTED_FILE".to_vec(),
+            ),
+            Op::Mkdir => DirEntryInput::dir(b"race_name".to_vec(), 0o755, 2, sub_inner),
+            Op::Symlink => DirEntryInput::symlink(b"race_name".to_vec(), 2, b"real/target".to_vec()),
+        };
+        let d_v2 = build_prolly_dir(
+            &[
+                committed_entry,
+                DirEntryInput::file_inline(b"seed.txt".to_vec(), 0o644, 1, b"seed".to_vec()),
+            ],
+            cas.as_ref(),
+        )
+        .unwrap();
+        let root_v2 = build_prolly_dir(
+            &[DirEntryInput::dir(b"d".to_vec(), 0o755, 2, d_v2)],
+            cas.as_ref(),
+        )
+        .unwrap();
+
+        let mnt = MountInstance::new(
+            MountConfig {
+                mount_id: format!("cr-{op_name}"),
+                root_shard_id: root_v1,
+                scratch_root: tmp.join("scratch"),
+                read_only: false,
+            },
+            Arc::clone(&cas),
+        )
+        .unwrap();
+
+        // Look up `d` (fetches `root_v1` only; `d_v1` stays cold!).
+        let (d_ino, _) = mnt.lookup(ROOT_INO, b"d").unwrap();
+
+        // Seal a snapshot so we can deterministically `advance_base` `d_ino` from `d_v1` -> `d_v2`
+        // right while Thread 1 is paused inside `lookup_for_mutation` on `d_v1`.
+        let frozen = mnt.seal_snapshot().unwrap();
+        let mut dir_rebases = std::collections::HashMap::new();
+        dir_rebases.insert(ROOT_INO, root_v2);
+        dir_rebases.insert(d_ino, d_v2);
+        let plan = RebasePlan {
+            base_epoch: frozen.base_epoch,
+            frozen_gen: frozen.frozen_gen,
+            new_base_root: root_v2,
+            dir_rebases,
+            file_rebases: std::collections::HashMap::new(),
+            removed_bindings: Vec::new(),
+            retained_bindings: Vec::new(),
+            changed_files: 1,
+        };
+
+        let m1 = Arc::clone(&mnt);
+        let t1 = thread::spawn(move || match op {
+            Op::Create => m1.create(d_ino, b"race_name", 0o644),
+            Op::Mkdir => m1.mkdir(d_ino, b"race_name", 0o755),
+            Op::Symlink => m1.symlink(d_ino, b"race_name", b"evil/target"),
+        });
+
+        // Wait until Thread 1 is paused fetching `d_v1`.
+        {
+            let mut st = fetcher.state.lock().unwrap();
+            while !st.1 {
+                st = fetcher.cv.wait(st).unwrap();
+            }
+        }
+
+        // Advance base to `d_v2` (folding `race_name` into base with an empty overlay!).
+        assert!(mnt.advance_base(plan).unwrap());
+        drop(frozen);
+
+        // Resume Thread 1: `d_v1` says `race_name` is absent, but `d_ino` now has `d_v2`!
+        {
+            let mut st = fetcher.state.lock().unwrap();
+            st.2 = true;
+            fetcher.cv.notify_all();
+        }
+
+        let res = t1.join().unwrap();
+        assert!(
+            matches!(res, Err(FsError::AlreadyExists)),
+            "{op_name} must detect concurrent advance_base and return AlreadyExists, got {res:?}"
+        );
+
+        // Confirm committed entry in `d_v2` was NOT overwritten or hidden!
+        let (live_ino, _) = mnt.lookup(d_ino, b"race_name").unwrap();
+        match op {
+            Op::Create => assert_eq!(mnt.read(live_ino, 0, 64).unwrap(), b"COMMITTED_FILE"),
+            Op::Mkdir => {
+                let (k_ino, _) = mnt.lookup(live_ino, b"keep.txt").unwrap();
+                assert_eq!(mnt.read(k_ino, 0, 64).unwrap(), b"DO_NOT_HIDE");
+            }
+            Op::Symlink => assert_eq!(mnt.readlink(live_ino).unwrap(), b"real/target"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn stale_opendir_scan_after_rename_and_snapshot_does_not_reinsert_alias() {
+    use merklefs_cas::{CasError, MetaKind, ObjectFetcher, StagingWriter};
+    use std::sync::{Condvar, Mutex};
+
+    struct PauseLeafFetcher {
+        backing: Arc<CasStore>,
+        pause_shard: Hash256,
+        state: Mutex<(bool, bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl ObjectFetcher for PauseLeafFetcher {
+        fn fetch_metadata(&self, kind: MetaKind, id: Hash256) -> Result<Vec<u8>, CasError> {
+            if kind == MetaKind::DirShard && id == self.pause_shard {
+                let mut st = self.state.lock().unwrap();
+                if st.0 {
+                    st.0 = false;
+                    st.1 = true;
+                    self.cv.notify_all();
+                    while !st.2 {
+                        st = self.cv.wait(st).unwrap();
+                    }
+                }
+            }
+            match kind {
+                MetaKind::DirShard => Ok(self.backing.ensure_dir_shard(id)?.as_bytes().to_vec()),
+                MetaKind::ExtentShard => {
+                    let path = self.backing.object_path(merklefs_cas::ObjectKind::ExtentShard, id);
+                    self.backing.ensure_extent_shard(id, None)?;
+                    std::fs::read(&path).map_err(CasError::Io)
+                }
+            }
+        }
+
+        fn fetch_payload(&self, id: Hash256, _staging: &mut StagingWriter) -> Result<(), CasError> {
+            Err(CasError::NotFound(id))
+        }
+    }
+
+    let tmp = temp_dir("stale-opendir-alias");
+    let backing_cas =
+        CasStore::open(CasConfig::new(tmp.join("backing_cas")), Arc::new(NoopFetcher)).unwrap();
+
+    // Build a 2-leaf Prolly directory (> MAX_LEAF_ENTRIES = 1024) so `first_leaf_id` stays
+    // cold while `z_target.txt` lives in the last leaf!
+    let mut entries: Vec<DirEntryInput> = (0..1200u32)
+        .map(|i| {
+            DirEntryInput::file_inline(
+                format!("f_{i:04}.txt").into_bytes(),
+                0o644,
+                1,
+                b"x".to_vec(),
+            )
+        })
+        .collect();
+    entries.push(DirEntryInput::file_inline(
+        b"z_target.txt".to_vec(),
+        0o644,
+        1,
+        b"LIVE_Y_DATA".to_vec(),
+    ));
+    let root = build_prolly_dir(&entries, backing_cas.as_ref()).unwrap();
+    let root_shard = backing_cas.ensure_dir_shard(root).unwrap();
+    assert!(root_shard.is_radix_internal());
+    let first_leaf_id = root_shard.entry(0).target_id;
+
+    let fetcher = Arc::new(PauseLeafFetcher {
+        backing: Arc::clone(&backing_cas),
+        pause_shard: first_leaf_id,
+        state: Mutex::new((true, false, false)),
+        cv: Condvar::new(),
+    });
+    let cas = CasStore::open(
+        CasConfig::new(tmp.join("cas")),
+        Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>,
+    )
+    .unwrap();
+
+    // Pre-build `root_v2` in local CAS where `z_target.txt` has been renamed to `z_moved.txt`.
+    let root_v2 = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"z_moved.txt".to_vec(),
+            0o644,
+            2,
+            b"LIVE_Y_DATA".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "stale-opendir".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Instantiate `z_target.txt` (touches only root + last leaf; `first_leaf_id` stays cold!).
+    let (z_ino, _) = mnt.lookup(ROOT_INO, b"z_target.txt").unwrap();
+
+    // Start `opendir(ROOT_INO)` on Thread 1: it captures old `base_shard = root` and pauses on `first_leaf_id`.
+    let m1 = Arc::clone(&mnt);
+    let t_opendir = thread::spawn(move || m1.opendir(ROOT_INO));
+
+    {
+        let mut st = fetcher.state.lock().unwrap();
+        while !st.1 {
+            st = fetcher.cv.wait(st).unwrap();
+        }
+    }
+
+    // Rename `z_target.txt` -> `z_moved.txt` and advance base to `root_v2` without touching `first_leaf_id`.
+    mnt.rename(ROOT_INO, b"z_target.txt", ROOT_INO, b"z_moved.txt")
+        .unwrap();
+    let frozen = mnt.seal_snapshot().unwrap();
+    let mut dir_rebases = std::collections::HashMap::new();
+    dir_rebases.insert(ROOT_INO, root_v2);
+    let plan = merklefs_delta::RebasePlan {
+        base_epoch: frozen.base_epoch,
+        frozen_gen: frozen.frozen_gen,
+        new_base_root: root_v2,
+        dir_rebases,
+        file_rebases: std::collections::HashMap::new(),
+        removed_bindings: Vec::new(),
+        retained_bindings: Vec::new(),
+        changed_files: 0,
+    };
+    assert!(mnt.advance_base(plan).unwrap());
+    drop(frozen);
+
+    // Resume stale `opendir`: it now scans the old last leaf containing `z_target.txt`.
+    {
+        let mut st = fetcher.state.lock().unwrap();
+        st.2 = true;
+        fetcher.cv.notify_all();
+    }
+    let _dh = t_opendir.join().unwrap().unwrap();
+
+    // Stale `opendir` MUST NOT have re-inserted `(ROOT_INO, "z_target.txt") -> z_ino` into `dentries`!
+    assert!(matches!(
+        mnt.lookup(ROOT_INO, b"z_target.txt"),
+        Err(FsError::NotFound)
+    ));
+    assert!(matches!(
+        mnt.unlink(ROOT_INO, b"z_target.txt"),
+        Err(FsError::NotFound)
+    ));
+    let (live_y, _) = mnt.lookup(ROOT_INO, b"z_moved.txt").unwrap();
+    assert_eq!(live_y, z_ino);
+    assert_eq!(mnt.read(live_y, 0, 64).unwrap(), b"LIVE_Y_DATA");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rename_out_of_detached_swap_subtree_is_rejected() {
+    let tmp = temp_dir("rename-detached-swap");
+    let cas = setup_cas(&tmp);
+
+    let sub_shard = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"secret.txt".to_vec(),
+            0o644,
+            1,
+            b"DETACHED_DATA".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let old_tree_shard = build_prolly_dir(
+        &[DirEntryInput::dir(b"sub".to_vec(), 0o755, 1, sub_shard)],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let new_tree_shard = build_prolly_dir(
+        &[DirEntryInput::file_inline(
+            b"fresh.txt".to_vec(),
+            0o644,
+            2,
+            b"NEW_TREE".to_vec(),
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+    let root = build_prolly_dir(
+        &[DirEntryInput::dir(
+            b"tree".to_vec(),
+            0o755,
+            1,
+            old_tree_shard,
+        )],
+        cas.as_ref(),
+    )
+    .unwrap();
+
+    let mnt = MountInstance::new(
+        MountConfig {
+            mount_id: "detach-rename".into(),
+            root_shard_id: root,
+            scratch_root: tmp.join("scratch"),
+            read_only: false,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+
+    // Retain `sub_ino` and instantiate `secret.txt` BEFORE swapping `/tree`.
+    let (tree_ino, _) = mnt.lookup(ROOT_INO, b"tree").unwrap();
+    let (sub_ino, _) = mnt.lookup(tree_ino, b"sub").unwrap();
+    let _ = mnt.lookup(sub_ino, b"secret.txt").unwrap();
+
+    mnt.swap_subtree(&[b"tree"], new_tree_shard).unwrap();
+
+    // Attempting to rename `secret.txt` out of detached `sub_ino` into `ROOT_INO` MUST fail!
+    assert!(matches!(
+        mnt.rename(sub_ino, b"secret.txt", ROOT_INO, b"escaped.txt"),
+        Err(FsError::NotFound)
+    ));
+    assert!(matches!(
+        mnt.lookup(ROOT_INO, b"escaped.txt"),
+        Err(FsError::NotFound)
+    ));
+
+    let snap = mnt.snapshot(None).unwrap();
+    let verify = MountInstance::new(
+        MountConfig {
+            mount_id: "detach-rename-verify".into(),
+            root_shard_id: snap.new_root_shard_id,
+            scratch_root: tmp.join("scratch"),
+            read_only: true,
+        },
+        Arc::clone(&cas),
+    )
+    .unwrap();
+    assert!(matches!(
+        verify.lookup(ROOT_INO, b"escaped.txt"),
+        Err(FsError::NotFound)
+    ));
+    let (vt, _) = verify.lookup(ROOT_INO, b"tree").unwrap();
+    let (vf, _) = verify.lookup(vt, b"fresh.txt").unwrap();
+    assert_eq!(verify.read(vf, 0, 64).unwrap(), b"NEW_TREE");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 
 
